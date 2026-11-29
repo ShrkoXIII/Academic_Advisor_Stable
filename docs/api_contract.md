@@ -25,6 +25,37 @@ Serving requests and delta validation read history without publishing or
 activating bundles. Durable preview, commit, activation, rollback and
 finalization belong to the administrative workflow.
 
+Recommendation results expose the target semester as `part_id` and the selected
+Frozen History cutoff as `history_as_of_part`. Both are JSON integers at the top
+level of the result and also appear in `metadata`. This includes empty plan
+results and completed split-input results. Request-status lookups include them
+inside the `result` object.
+
+## Student response fields
+
+The student adapter reads the diploma GPA and type from `data.studentAcademicInfo` using the configured diploma aliases. For older responses without that object, it reads the aliases from `data.studentDegreeInfo`.
+
+| Model feature | Source in `data.studentDegreeInfo` |
+| --- | --- |
+| `prior_total_reg_courses` | `TOTAL_REG_COURSES` |
+| `prior_total_reg_credits` | `TOTAL_REG_CREDITS` |
+| `prior_total_fail_courses` | `TOTAL_FAIL_COURSES` |
+| `prior_total_fail_credits` | `TOTAL_FAIL_CREDITS` |
+| `prior_registered_semesters` | `REG_TOTAL_SEMESTERS` |
+
+Present degree fields take precedence over legacy supplements for the model counters. The failure credit ratio divides the two mapped credit counters and is unavailable for a missing input or zero denominator. The current university response supplies `TOTAL_REG_CREDITS` as the beginning-of-semester GPA credit count. By default, the projection adds the recommended plan's credits to this count. Explicit sourced GPA-credit overrides and registered-credit timing evidence remain supported, including corrections to a documented end-of-semester total.
+
+## Course response fields and elective limits
+
+`ATTEMPTS_COUNT` counts attempts before the target semester. The candidate's `attempt_number` is this count plus one. `LAST_FINISH_STATUS` and `LAST_FINAL_MARK` describe the prior attempt. An omitted mark, JSON null, blank text, or the string `"null"` is treated as an absent `LAST_FINAL_MARK`. A supplied mark must be finite and nonnegative, and zero counts as a recorded mark. The official status controls repeat classification. `FINAL_MARK` and `FINISH_STATUS` describe the target semester and are excluded from prior-attempt classification. The latest registration semester may equal the target. A `previous_course_statuses` supplement can provide a sourced pre-target status when the official prior status is missing.
+
+`allowRegisterAllOptional` accepts `Y` or `N` and applies to university (`2`), faculty (`4`), and degree (`6`) electives. The limit is calculated separately for each `REQUIREMENT_ID` in the student's degree.
+
+- With `N`, the limit is `max(0, CREDITS_COUNT - REQUIREMENT_PASSED_CREDITS)`.
+- With `Y` and a positive remaining balance, a plan may go over that balance if one selected course can complete the group. Removing that course must leave the selected credits below the remaining balance. For 8 remaining credits and 3-credit courses, the plan may use 9 credits from the group. Once the group is complete, its limit is zero.
+
+The provider still supplies `registration_policy` for the load profile, repeat limits, and policies for other requirement groups. The elective flag governs the three elective types. The older `allow_register_all_optional_confirmed` field is accepted for compatibility.
+
 ## Python imports
 
 Use `src.api.app:create_app` as the Uvicorn factory. Use the canonical paths

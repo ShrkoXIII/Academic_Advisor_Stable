@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from src.data.cleaning.cleaning_utils import clean_id
-from src.data.academic_calendar import count_regular_semesters_between, is_regular_semester
+from src.data.academic_calendar import is_regular_semester
 
 from .constraints import PlanConstraints, normalize_requirement_policies
 from .course_status import classify_candidate_status
@@ -97,13 +97,6 @@ def derive_prior_fail_credit_ratio(failed: float | None, registered: float | Non
     return None if registered in (None, 0) or failed is None else failed / registered
 
 
-def derive_observed_gap_semesters(previous_part: int, target_part: int, *, target_registered: bool) -> int:
-    """Count intervening regular terms and the target if it is regular and unregistered."""
-    return count_regular_semesters_between(previous_part, target_part) + (
-        is_regular_semester(target_part) and not target_registered
-    )
-
-
 def normalize_student_payload(snapshot, *, student_id, degree_id, part_id):
     """Accept ready history values and derive only GPA trend and semester.
 
@@ -152,9 +145,7 @@ def _explicitly_ineligible(record):
 def normalize_candidate_payloads(records, snapshot):
     """Accept eligible ready candidates without catalog joins or attempt rebuilds.
 
-    attempt_number must match clean_student_course's chronological count per
-    (student_id, course_id), across degrees, assigned before finish-status and
-    GPA-inclusion filters. It is not a failure count. Backend supplies it.
+    The Backend supplies the current attempt number for each candidate.
     """
     if not isinstance(records, list) or any(not isinstance(row, Mapping) for row in records):
         raise ValueError("candidates must be a list of mappings.")
@@ -212,7 +203,8 @@ def normalize_request_payload(request):
     group_policies = request.get("requirement_group_policies")
     constraints = PlanConstraints(exact, policies, failed, withdrawn,
                                   requirement_group_policies=group_policies,
-                                  max_new_courses=request.get("max_new_courses"))
+                                  max_new_courses=request.get("max_new_courses"),
+                                  completion_overflow_group_ids=request.get("completion_overflow_group_ids", ()))
     metadata = {key: request[key] for key in ("allowed_fail_credits", "allowed_pass_position_type") if key in request}
     return identity, constraints, metadata
 

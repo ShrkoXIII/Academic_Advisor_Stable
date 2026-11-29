@@ -28,6 +28,7 @@ NUMERIC_FEATURES = [
     "prior_total_fail_credits",
     "prior_fail_credit_ratio",
     "prior_registered_semesters",
+    # Cumulative absent regular terms within the observed history before the target.
     "observed_gap_semesters",
     # Pre-university and course/plan properties.
     "diploma_gpa",

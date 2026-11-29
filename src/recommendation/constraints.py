@@ -76,6 +76,7 @@ class PlanConstraints:
     allowed_withdrawn_repeat_credits: Decimal | None = None
     requirement_group_policies: dict[str, Decimal] | None = None
     max_new_courses: int | None = None
+    completion_overflow_group_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, "target_credits", _credit_value(self.target_credits, "target_credits", positive=True))
@@ -105,6 +106,14 @@ class PlanConstraints:
                     raise ValueError("Duplicate requirement group policy.")
                 groups[normalized] = _credit_value(value, "remaining group credits")
             object.__setattr__(self, "requirement_group_policies", groups)
+        if not isinstance(self.completion_overflow_group_ids, (list, tuple)):
+            raise ValueError("Completion overflow group IDs must be a list of group IDs.")
+        completion_groups = tuple(sorted(_requirement_id(key) for key in self.completion_overflow_group_ids))
+        if len(completion_groups) != len(set(completion_groups)):
+            raise ValueError("Duplicate completion overflow group ID.")
+        if set(completion_groups) - (self.requirement_group_policies or {}).keys():
+            raise ValueError("Completion overflow groups require remaining credit policies.")
+        object.__setattr__(self, "completion_overflow_group_ids", completion_groups)
         if self.max_new_courses is not None:
             if (isinstance(self.max_new_courses, (bool, np.bool_))
                     or not isinstance(self.max_new_courses, (int, np.integer)) or self.max_new_courses < 0):
@@ -137,19 +146,22 @@ def enumerate_feasible_plan_indices(candidates, constraints, *, search_stats=Non
     if uncovered:
         raise ValueError(f"Missing requirement policy for candidates: {sorted(uncovered)}.")
     group_ids = None
-    if constraints.requirement_group_policies is not None:
+    group_limits = constraints.requirement_group_policies
+    if group_limits is not None:
         if "requirement_group_id" not in candidates:
             raise ValueError("Missing candidate requirement_group_id.")
         group_ids = [_requirement_id(value) for value in candidates.requirement_group_id]
-        if set(group_ids) - constraints.requirement_group_policies.keys():
+        if set(group_ids) - group_limits.keys():
             raise ValueError("Missing requirement group policies for candidates.")
 
+    completion_groups = set(constraints.completion_overflow_group_ids)
     options = {} if search_stats is None else {"search_stats": search_stats}
     if search_stats is not None:
         search_stats["feasible_plan_count"] = 0
     for plan in enumerate_plan_indices(candidates, target_credits=constraints.target_credits, **options):
         consumed = {}
         group_consumed = {}
+        largest_completion_course = {}
         new_count = 0
         failed = withdrawn = Decimal("0")
         feasible = True
@@ -158,7 +170,10 @@ def enumerate_feasible_plan_indices(candidates, constraints, *, search_stats=Non
             if group_ids is not None:
                 group_id = group_ids[index]
                 group_consumed[group_id] = sum_credit_values((group_consumed.get(group_id, Decimal(0)), cost))
-                if group_consumed[group_id] > constraints.requirement_group_policies[group_id]:
+                remaining = group_limits[group_id]
+                if group_id in completion_groups and remaining > 0:
+                    largest_completion_course[group_id] = max(largest_completion_course.get(group_id, cost), cost)
+                elif group_consumed[group_id] > remaining:
                     feasible = False
                     break
             new_count += groups[index] == "NEW"
@@ -176,6 +191,15 @@ def enumerate_feasible_plan_indices(candidates, constraints, *, search_stats=Non
             if (failed > constraints.allowed_failed_repeat_credits
                     or (constraints.allowed_withdrawn_repeat_credits is not None
                         and withdrawn > constraints.allowed_withdrawn_repeat_credits)):
+                feasible = False
+                break
+        if not feasible:
+            continue
+        for group_id, largest_course in largest_completion_course.items():
+            remaining = group_limits[group_id]
+            total = group_consumed[group_id]
+            # Check the whole subset so any selected course may complete the group.
+            if total > remaining and sum_credit_values((total, largest_course.copy_negate())) >= remaining:
                 feasible = False
                 break
         if feasible:

@@ -180,3 +180,106 @@
 - Updated README, the architecture and API contract, and the pipeline map to reflect serving, ranking, and the 31/43 feature contracts.
 - Confirmed all 23 forwarded names and all 29 HTTP cases. Full suite matched Phase 6 with 996 passed, 2 known failures and 2 skips.
 - Recorded the consumer matrix and the actual Phase 4B, 5 and 6 sequence in the [Phase 7 report](reports/API_RECOMMENDATION_PHASE_7_REPORT.md).
+
+## 2026-11-20 — Phase 8A training attempts and historical curriculum matches
+- Corrected degree-scoped, status-qualified attempts after 20193 in `clean_student_course.py`. Updated the Backend docstring in `inputs.py`, README and the pipeline map.
+- Corrected separate join counts in `build_student_course_enriched.py`. All 67 historical curriculum misses reached both training matrices.
+- Extended `test_clean_student_course.py` and `test_build_student_course_enriched.py`. Passed 209 related unit tests and 32 integration tests.
+- Full suite had 1,010 passes, two known failures and two skips. [Arabic handover report](reports/PHASE_8A_TARGETED_CORRECTIONS.md)
+
+## 2026-11-21 — Data Cleaning pilot build and validation
+
+- Ran all nine data stages through `src.main` and verified 15 new Parquet outputs under `data/clean/`, `data/merged/`, and `data/temporal/`.
+- Confirmed 356,988 train and 67,569 test outcomes and 39,472 additional temporal registrations. Later outlier triggers excluded 4,104 training outcomes.
+- Passed 283 focused tests. The full suite had 1,010 passes, two known frozen-history filename failures, and two skips.
+- Updated `PROJECT_PIPELINE_SUMMARY.md`, `SECTION_DATA_CLEANING.md`, and `PIPELINE_REVIEW_STATUS.md` in `docs/project_overview/` with actual results and the pending decision on temporal data acceptance.
+
+## 2026-11-21 — Features build and grade-history validation
+
+- Built and reopened both 92-column temporal feature tables, the training Course History state, and frozen bundles for 20243 and 20251.
+- Verified ordered 31/43 matrices and historical course and roster context. Degree-scoped GPA recalculation changed 4,728 train and 9 test rows, blocking Modeling readiness.
+- Focused suite had 158 passes and two known filename failures. Full suite had 1,010 passes, the same two failures, and two skips.
+- Recorded results in `docs/project_overview/SECTION_FEATURES.md`, `PROJECT_PIPELINE_SUMMARY.md`, and `PIPELINE_REVIEW_STATUS.md`.
+
+## 2026-11-21 — Phase 8B degree-scoped GPA history
+
+- Scoped both GPA lags to student and degree in `src/features/temporal_features.py` and verified seven cases in `tests/unit/test_temporal_features.py`.
+- Rebuilt seven Features outputs, verified all input fingerprints, and matched both model matrices and cutoff bundles to their contracts.
+- Focused tests had 164 passes and the two known filename failures. The full suite had 1,016 passes, the same failures, and two skips.
+- Recorded GPA changes and diagnosed source counter discrepancies in `SECTION_FEATURES.md`, `PROJECT_PIPELINE_SUMMARY.md`, and `PIPELINE_REVIEW_STATUS.md`.
+
+## 2026-11-21 — Train both model stages on degree-scoped GPA features
+
+- Trained the 43- and 31-feature grade and fail models on the corrected Features data. All 33 input and source fingerprints matched before and after fitting.
+- Saved four models and supporting files under `models/`, `data/artifacts/`, and `data/evaluation/shortlist/`.
+- Reopened the four models and reproduced the predictions and metrics on 67,569 holdout rows. All 102 focused tests passed.
+- Recorded holdout results and limits in `PROJECT_PIPELINE_SUMMARY.md` and `PIPELINE_REVIEW_STATUS.md`.
+
+## 2026-11-25 — Count cumulative missing regular semesters
+
+- Share one chronological count between the API adapter and temporal feature builder, using only history before each target.
+- Keep the Cleaning outlier input and `attempt_number` and `total_*` mappings under their existing contracts.
+- Passed 188 focused and 245 broader tests. Read-only build changed only `observed_gap_semesters` on 2,748 train and 1,554 test rows.
+- Recorded the approved definition in `SECTION_FEATURES.md` and the pending rebuild and retraining in `PIPELINE_REVIEW_STATUS.md`.
+
+## 2026-11-25 — Map diploma and degree counters from the university response
+
+- Read diploma fields from `studentAcademicInfo` and prefer the five specified `studentDegreeInfo` counters over legacy supplements.
+- Compute the failure credit ratio from those counters and retain separate attestation for `current_gpa_credits`.
+- Passed 87 focused and 257 broader tests. The real sample's mapped credits and semester count differ from its saved holdout features.
+- Documented the API mapping and temporal comparison in `api_contract.md`, `SECTION_FEATURES.md`, and `PIPELINE_REVIEW_STATUS.md`.
+
+## 2026-11-25 — Read university credit bounds in Streamlit
+
+- Removed manual credit entry in university mode and forwarded `registserRule` bounds to FastAPI for its existing registration policy.
+- Clarified the optional academic degree identifier. Updated the Streamlit request test; 25 focused tests passed.
+
+## 2026-11-25 — Identify upstream HTTP errors in Streamlit
+
+- University errors now identify the endpoint, HTTP method and parameter names without exposing their values.
+- Updated `ui_client.py` and its error regression test; 26 focused tests passed.
+
+## 2026-11-25 — Accept university history statistics in Streamlit
+
+- Validate the semester of raw `CoursesStatistsic` responses in `ui_client.py` and use the local Frozen History bundle for scoring.
+- Updated the Streamlit history check and added cutoff regression cases. All 28 focused tests passed.
+
+## 2026-11-25 — Recommend exactly the student's university credit maximum
+
+- Submit `registserRule.MAX_CREDITS` as the exact plan target from Streamlit `views.py` and document it in `README.md`.
+- Cover the UI request and FastAPI policy conflict in `test_stable_ui_views.py` and `test_api_stable.py`.
+- Passed 28 focused and 233 related tests. The saved university response produced an exact target of 21 credits.
+
+## 2026-11-25 — Bind university evidence and stage cumulative-gap features
+
+- Bind local evidence to the requested student, degree and semester in `ui_client.py` and `streamlit_app.py`.
+- Document the private file format in `README.md` and `.env.example` and cover identity matches in `test_ui_client.py`.
+- Stage both feature tables and course-history state. Verified cumulative gaps, 31/43 projections and both frozen cutoffs.
+- Passed 123 tests. The saved university response still needs official GPA credits, previous statuses and registration policy.
+
+## 2026-11-29 — Apply university GPA, prior attempts, and elective rules
+
+- Use opening `TOTAL_REG_CREDITS` for projections and use `LAST_*` for prior attempts in the student and course adapters and validators.
+- Apply `Y/N` to each university, faculty, or degree elective group through the API and plan engine. With `Y`, permit one course needed to complete a group.
+- Document the provider contract in `README.md` and `api_contract.md` and cover the changes in HTTP, student snapshot, and engine tests.
+- Passed 143 focused tests. Full suite had 1,056 passes, 2 skips, 2 known frozen-history filename failures, and 1 standalone timeout cleanup failure.
+
+## 2026-11-29 — Compare the registered plan with the top recommendation
+
+- `streamlit_app.py` now requests one recommendation and shows two tables with course hours, marks, modeled failure risk, and semester GPA.
+- Read recorded courses from the StudentCourse export in `views.py` and reuse outcome validation from `observed_plan.py`. Score the registered plan using earlier data.
+- Updated `README.md`, `verify_release.py`, `test_stable_ui_views.py`, and `test_streamlit_stable.py` for the two-table workflow.
+- Passed 245 related tests and verified actual data lookup for 20252. Live local scoring requires the serving manifest.
+
+## 2026-11-29 — Generate from saved university JSON replies
+
+- `streamlit_app.py` accepts both saved replies and the two semester fields, using the local FastAPI and Frozen History.
+- `app.py` exposes both semesters in direct, completed and replayed recommendation JSON. Updated `README.md` and `api_contract.md`.
+- Added coverage in `test_api_stable.py` and `test_streamlit_stable.py`. Passed 9 focused and 133 related tests, with 1 platform skip.
+- Saved files passed request parsing. Scoring requires the serving manifest, official registration policy and 14 missing prior course statuses.
+
+## 2026-11-29 — Accept blank prior marks in course replies
+
+- `courses.py` interprets blank and text-null `LAST_FINAL_MARK` values as absent for first attempts and duplicate checks.
+- Preserve numeric zero and report the row index for malformed marks. Documented the provider contract in `api_contract.md`.
+- Added `test_api_stable.py` coverage for blank marks, invalid values and prior-status requirements. Passed 18 focused and 112 related tests.

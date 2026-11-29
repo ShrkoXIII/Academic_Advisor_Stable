@@ -1,15 +1,15 @@
-"""Build beginning-of-semester snapshots without HTTP or new feature formulas."""
+"""Normalize student sources and derive the recommendation features."""
 import pandas as pd
 
+from src.data.academic_calendar import cumulative_missing_regular_semesters
 from src.features.temporal_features import compute_student_gpa_history, add_student_history_features
 from src.recommendation.inputs import (
-    BACKEND_SNAPSHOT_COLUMNS, derive_observed_gap_semesters, derive_prior_fail_credit_ratio,
-    derive_semester_and_gpa_trend,
+    BACKEND_SNAPSHOT_COLUMNS, derive_prior_fail_credit_ratio, derive_semester_and_gpa_trend,
 )
 
 from ..validators.common import ApiError, ValidationResult, number
 from ..validators.student import (
-    COUNTS, DIRECT, SOURCED_FIELDS, _official_gpa_credits, diploma_value, extract_student_info,
+    DIRECT, PRIOR_TOTAL_FIELDS, SOURCED_FIELDS, _official_gpa_credits, diploma_value, extract_student_info,
     missing_student_supplement, normalize_student_history, student_field_value, student_supplement_value,
     validate_diploma_gpa, validate_grade_version, validate_history_target, validate_mapped_student_value,
     validate_student_counter, validate_student_source_match, validate_student_supplements,
@@ -20,20 +20,20 @@ def adapt_student(request, *, settings, grade_scale=None):
     """Return the existing diagnostic result, with a snapshot when construction completes."""
     result = ValidationResult(checks={"identity": "unavailable", "grade_scale": "unavailable"})
     try:
-        expected, info, histories = extract_student_info(request, result)
+        expected, info, academic_info, histories = extract_student_info(request, result)
         result.normalized = build_student_snapshot(
             info, histories, expected, request.get("integration_context") or {},
-            settings=settings, grade_scale=grade_scale, result=result)
+            academic_info=academic_info, settings=settings, grade_scale=grade_scale, result=result)
     except ApiError as error:
         result.add(error)
     return result
 
 
-def build_student_snapshot(info, histories, expected, context, *, settings, grade_scale, result):
+def build_student_snapshot(info, histories, expected, context, *, settings, grade_scale, result, academic_info=None):
     """Map sources, add historical features, and retain field-level diagnostics."""
     snapshot = {key: None for key in BACKEND_SNAPSHOT_COLUMNS}
     snapshot.update(expected)
-    map_student_fields(snapshot, info, settings, result)
+    map_student_fields(snapshot, info, settings, result, academic_info=academic_info)
     add_sourced_student_values(snapshot, info, expected, context, result)
     add_history_features(histories, info, expected, snapshot, result)
     snapshot["prior_fail_credit_ratio"] = derive_prior_fail_credit_ratio(
@@ -46,7 +46,7 @@ def build_student_snapshot(info, histories, expected, context, *, settings, grad
     return snapshot
 
 
-def map_student_fields(snapshot, info, settings, result):
+def map_student_fields(snapshot, info, settings, result, *, academic_info=None):
     """Map degree fields and configured diploma aliases, preserving partial values."""
     for key, source in DIRECT.items():
         try:
@@ -56,10 +56,11 @@ def map_student_fields(snapshot, info, settings, result):
                 validate_mapped_student_value(key, snapshot[key])
         except ApiError as error:
             result.add(error)
+    diploma_source = info if academic_info is None else academic_info
     for key, aliases in (("diploma_gpa", settings.diploma_gpa_aliases),
                          ("diploma_type_id", settings.diploma_type_aliases)):
         try:
-            value = diploma_value(info, key, aliases)
+            value = diploma_value(diploma_source, key, aliases)
             snapshot[key] = value if key.endswith("id") else float(value)
             if key == "diploma_gpa":
                 validate_diploma_gpa(snapshot[key])
@@ -68,33 +69,49 @@ def map_student_fields(snapshot, info, settings, result):
 
 
 def add_sourced_student_values(snapshot, info, expected, context, result):
-    """Add attested beginning totals; never infer unknown academic sources."""
+    """Read degree counters and resolve beginning-of-semester GPA credits."""
     values = context.get("student_values", {})
     validate_student_supplements(values)
     official_credits, official_provenance = None, None
     try:
         official_credits, official_provenance = _official_gpa_credits(
-            info, context.get("total_reg_credits_source"), expected)
+            info, context.get("total_reg_credits_source"), expected,
+            use_degree_default="current_gpa_credits" not in values,
+        )
+        if official_credits is not None:
+            value = float(official_credits)
+            validate_mapped_student_value("current_gpa_credits", value)
+            snapshot["current_gpa_credits"] = value
     except ApiError as error:
         result.add(error)
-    if official_credits is not None:
-        snapshot["current_gpa_credits"] = snapshot["prior_total_reg_credits"] = float(official_credits)
+        official_credits, official_provenance = None, None
+    registered_credit_source = "unavailable"
     for key in SOURCED_FIELDS:
         try:
+            direct_source = PRIOR_TOTAL_FIELDS.get(key)
+            if direct_source is not None and info.get(direct_source) is not None:
+                value = float(student_field_value(info, key, direct_source))
+                validate_mapped_student_value(key, value)
+                snapshot[key] = value
+                if key in {"prior_total_reg_courses", "prior_total_reg_credits"}:
+                    result.summary["registration_totals_require_timing_contract"] = True
+                if key == "prior_total_reg_credits":
+                    registered_credit_source = "studentDegreeInfo.TOTAL_REG_CREDITS"
+                continue
             if key not in values:
-                missing_student_supplement(key, context, official_credits, result)
+                missing_student_supplement(key, official_credits, result)
                 continue
             numeric_value = student_supplement_value(values[key], key, expected, official_credits)
-            snapshot[key] = float(numeric_value)
-            validate_student_source_match(info, key, numeric_value, snapshot[key])
-            raw_total = {"prior_total_reg_courses": "TOTAL_REG_COURSES", "prior_total_reg_credits": "TOTAL_REG_CREDITS"}.get(key)
-            if raw_total in info:
-                result.summary["registration_totals_require_timing_contract"] = True
+            value = float(numeric_value)
+            validate_student_source_match(info, key, numeric_value, value)
+            snapshot[key] = value
+            if key == "prior_total_reg_credits":
+                registered_credit_source = "sourced_supplement"
         except ApiError as error:
             result.add(error)
     result.summary["gpa_credit_provenance"] = {
         "denominator": official_provenance or ("sourced_override" if snapshot["current_gpa_credits"] is not None else "unavailable"),
-        "prior_total_reg_credits": official_provenance or ("sourced_supplement" if snapshot["prior_total_reg_credits"] is not None else "unavailable"),
+        "prior_total_reg_credits": registered_credit_source,
     }
 
 
@@ -110,7 +127,8 @@ def add_history_features(histories, info, expected, snapshot, result):
         target[key] = snapshot[source]
     full_columns = {"last_enrolled_gpa", "total_reg_courses", "total_reg_credits", "total_fail_courses", "total_fail_credits", "reg_total_semesters"}
     frame = pd.DataFrame([*records, target])
-    if records and all(full_columns.issubset(row) for row in records):
+    if (info.get(PRIOR_TOTAL_FIELDS["prior_registered_semesters"]) is None and records
+            and all(full_columns.issubset(row) for row in records)):
         target["last_enrolled_gpa"], target["reg_total_semesters"] = None, None
         frame = pd.DataFrame([*records, target])
         lookup, _ = add_student_history_features(frame[["student_status_id"]], frame[["student_status_id"]].iloc[:0], frame)
@@ -128,16 +146,9 @@ def add_history_features(histories, info, expected, snapshot, result):
         snapshot[key] = None if pd.isna(last[key]) else float(last[key])
         if snapshot[key] is None:
             result.unavailable_fields.append(key)
-    registered = [row for row in records if row["semester_reg_courses"] > 0]
-    current_registered = None if target_count is None else target_count > 0
-    if current_registered is None and info.get("SEMESTER_REG_CREDITS") is not None:
-        if number(info["SEMESTER_REG_CREDITS"], "SEMESTER_REG_CREDITS") > 0:
-            current_registered = True  # Positive credits prove positive course enrollment.
-    if registered and current_registered is not None:
-        previous = max(row["part_id"] for row in registered)
-        snapshot["observed_gap_semesters"] = derive_observed_gap_semesters(
-            previous, expected["part_id"], target_registered=current_registered,
-        )
+    if records:
+        parts = sorted(row["part_id"] for row in records)
+        snapshot["observed_gap_semesters"] = cumulative_missing_regular_semesters(parts)[-1]
     else:
         result.unavailable_fields.append("observed_gap_semesters")
     result.checks["student_history_schema"] = "verified"

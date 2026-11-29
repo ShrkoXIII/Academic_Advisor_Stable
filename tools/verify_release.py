@@ -96,7 +96,10 @@ def probe(api_url, streamlit_url):
     assert not app.exception
     app.text_area[0].set_value(json.dumps(request))
     app.button(key="run_evaluation").click().run()
-    assert not app.exception and len(app.session_state["evaluation"]["result"]["recommendations"]) == 3
+    assert not app.exception
+    evaluation = app.session_state["evaluation"]
+    assert evaluation["request"]["top_k"] == 1
+    assert [plan["rank"] for plan in evaluation["result"]["recommendations"]] == [1]
     # AppTest does not provide file-upload injection. Supply the parsed, explicitly fictional
     # registration through session state; scoring and rendering remain the real application.
     state = dict(app.session_state["evaluation"])
@@ -104,15 +107,17 @@ def probe(api_url, streamlit_url):
     app.session_state["evaluation"] = state
     app.run()
     assert not app.exception
-    assert not any("تعذر استكمال" in warning.value for warning in app.warning)
-    observed = app.dataframe[0].value
-    assert len(observed) == 2 and {"predicted_mark", "expected_points", "expected_grade"}.issubset(observed.columns)
-    comparison = app.dataframe[-1].value
-    assert comparison["plan"].tolist() == ["Actual registered plan", "Top 1", "Top 2", "Top 3"]
-    assert comparison["predicted_semester_gpa"].notna().all()
-    assert comparison["predicted_cumulative_gpa"].notna().all()
-    assert comparison["actual_semester_gpa"].isna().all()
-    print("Streamlit rendered observed-plan predictions, three alternatives, marks and GPA comparison", flush=True)
+    assert [header.value for header in app.subheader] == ["الخطة الفعلية", "أفضل خطة مقترحة"]
+    assert len(app.dataframe) == 2 and len(app.metric) == 6
+    actual, recommended = (table.value for table in app.dataframe)
+    columns = ["course_id", "course_name", "course_credits", "mark", "fail_risk_pct"]
+    assert actual.columns.tolist() == recommended.columns.tolist() == columns
+    assert len(actual) == len(recommended) == 2
+    assert set(actual.course_id) == {row["course_id"] for row in registration["courses"]}
+    assert set(recommended.course_id) == {row["course_id"] for row in result["recommendations"][0]["courses"]}
+    assert actual.mark.isna().all() and recommended.mark.between(0, 100).all()
+    assert actual.fail_risk_pct.between(0, 100).all() and recommended.fail_risk_pct.between(0, 100).all()
+    print("Streamlit rendered the registered plan and top recommendation with hours, available marks and GPA, and predicted failure risk", flush=True)
     print("Synthetic student/registration only; no university connection or real-student acceptance established", flush=True)
 
 

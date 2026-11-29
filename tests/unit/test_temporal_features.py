@@ -231,18 +231,77 @@ class PlanContextTests(unittest.TestCase):
 
 
 class StudentHistoryTests(unittest.TestCase):
-    def test_previous_gpa_uses_prior_registered_semester(self):
-        status = pd.DataFrame({
-            "student_status_id": ["S1", "S2"],
-            "student_id": ["STUDENT", "STUDENT"],
-            "part_id": [20241, 20242],
-            "semester_reg_courses": [2, 1],
-            "gpa_points": [3.1, 3.4],
-        })
+    def assert_gpa_history(self, status, expected):
+        columns = ["gpa_prev_1", "gpa_prev_2", "gpa_trend_delta", "gpa_trend_missing"]
+        result = compute_student_gpa_history(status).set_index("student_status_id")
+        expected = pd.DataFrame(expected, index=status["student_status_id"], columns=columns)
+        assert_frame_equal(result.sort_index(), expected.sort_index())
 
-        result = compute_student_gpa_history(status)
+    def test_previous_gpa_is_isolated_by_degree_when_student_returns(self):
+        status = semester_rows("S1", [20241, 20242, 20243, 20251, 20252], [3.0, 1.5, 3.25, 1.75, 4.0])
+        status["degree_id"] = ["D1", "D2", "D1", "D2", "D1"]
+        self.assert_gpa_history(status, [
+            (np.nan, np.nan, np.nan, 1),
+            (np.nan, np.nan, np.nan, 1),
+            (3.0, np.nan, np.nan, 1),
+            (1.5, np.nan, np.nan, 1),
+            (3.25, 3.0, 0.25, 0),
+        ])
 
-        self.assertEqual(result.loc[1, "gpa_prev_1"], 3.1)
+    def test_previous_gpa_preserves_same_degree_chronology(self):
+        status = semester_rows("S1", [20243, 20241, 20242], [2.75, 3.0, 3.25])
+        self.assert_gpa_history(status, [
+            (3.25, 3.0, 0.25, 0),
+            (np.nan, np.nan, np.nan, 1),
+            (3.0, np.nan, np.nan, 1),
+        ])
+
+    def test_zero_registered_courses_do_not_advance_gpa_history(self):
+        status = semester_rows("S1", [20241, 20242, 20243, 20251], [3.0, 1.0, 2.75, 4.0])
+        status.loc[1, "semester_reg_courses"] = 0
+        self.assert_gpa_history(status, [
+            (np.nan, np.nan, np.nan, 1),
+            (3.0, np.nan, np.nan, 1),
+            (3.0, np.nan, np.nan, 1),
+            (2.75, 3.0, -0.25, 0),
+        ])
+
+    def test_last_enrolled_gpa_takes_precedence_and_provides_initial_history(self):
+        status = semester_rows("S1", [20241, 20242, 20243, 20251], [3.0, 2.5, 3.25, 4.0])
+        status["degree_id"] = ["D1", "D2", "D1", "D1"]
+        status["last_enrolled_gpa"] = [2.0, np.nan, 2.75, np.nan]
+        self.assert_gpa_history(status, [
+            (2.0, np.nan, np.nan, 1),
+            (np.nan, np.nan, np.nan, 1),
+            (2.75, 2.0, 0.75, 0),
+            (3.25, 2.75, 0.5, 0),
+        ])
+
+    def test_second_gpa_and_trend_stay_missing_with_one_previous_gpa(self):
+        status = semester_rows("S1", [20241, 20242, 20243], [np.nan, 3.25, 4.0])
+        status = status.drop(columns="last_enrolled_gpa")
+        self.assert_gpa_history(status, [
+            (np.nan, np.nan, np.nan, 1),
+            (np.nan, np.nan, np.nan, 1),
+            (3.25, np.nan, np.nan, 1),
+        ])
+
+    def test_previous_gpa_is_isolated_by_student_within_same_degree(self):
+        first = semester_rows("S1", [20241, 20243, 20252], [3.0, 3.25, 4.0])
+        second = semester_rows("S2", [20242, 20251, 20253], [1.5, 1.75, 2.0])
+        self.assert_gpa_history(pd.concat([first, second], ignore_index=True), [
+            (np.nan, np.nan, np.nan, 1),
+            (3.0, np.nan, np.nan, 1),
+            (3.25, 3.0, 0.25, 0),
+            (np.nan, np.nan, np.nan, 1),
+            (1.5, np.nan, np.nan, 1),
+            (1.75, 1.5, 0.25, 0),
+        ])
+
+    def test_previous_gpa_requires_degree_id(self):
+        status = semester_rows("S1", [20241], [3.0]).drop(columns="degree_id")
+        with self.assertRaisesRegex(ValueError, "Incomplete student GPA history columns"):
+            compute_student_gpa_history(status)
 
     def test_current_and_future_results_cannot_change_current_history(self):
         history = semester_rows("S1", [20241, 20242, 20243], [2.0, 0.0, 4.0])

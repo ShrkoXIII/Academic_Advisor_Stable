@@ -16,6 +16,8 @@ from uuid import uuid4
 
 import requests
 
+from src.api.validators.common import ApiError, identity as api_identity
+
 
 MAX_REMOTE_BYTES = 8 * 1024 * 1024
 
@@ -208,18 +210,35 @@ def student_degree_id(response: dict[str, Any], student_id: str, part_id: int) -
     return str(degree_id)
 
 
-def load_context(config: Config) -> tuple[dict[str, Any], dict[str, Any]]:
+def load_context(config: Config, *, student_id: str, degree_id: str,
+                 part_id: int) -> tuple[dict[str, Any], dict[str, Any]]:
     if config.context_file is None:
         return {}, {}
     try:
-        contents = parse_json(config.context_file.read_text(encoding="utf-8"))
+        contents = parse_json(config.context_file.read_text(encoding="utf-8-sig"))
     except OSError as exc:
         raise ClientError("تعذر قراءة ملف integration_context المحدد في .env.") from exc
-    if set(contents) - {"student", "courses"} or not all(
+    if set(contents) - {"identity", "student", "courses"} or not all(
         isinstance(contents.get(key, {}), dict) for key in ("student", "courses")
     ):
-        raise ClientError('ملف السياق يجب أن يكون {"student": {...}, "courses": {...}}.')
-    return contents.get("student", {}), contents.get("courses", {})
+        raise ClientError('ملف السياق يجب أن يحتوي على كائنات identity وstudent وcourses.')
+    student, courses = contents.get("student", {}), contents.get("courses", {})
+    has_values = any(value is not None and value != {} for section in (student, courses)
+                     for value in section.values())
+    if "identity" not in contents and not has_values:
+        return student, courses
+
+    binding = contents.get("identity")
+    expected = {"student_id": student_id, "degree_id": degree_id, "part_id": part_id}
+    if not isinstance(binding, dict) or binding.keys() != expected.keys():
+        raise ClientError("حدد معرف الطالب والدرجة والفصل في identity داخل ملف السياق.")
+    try:
+        matches = api_identity(binding) == api_identity(expected)
+    except ApiError as exc:
+        raise ClientError("معرف الطالب أو الدرجة أو الفصل غير صالح في ملف السياق أو الطلب.") from exc
+    if not matches:
+        raise ClientError("ملف السياق يخص طالباً أو درجة أو فصلاً مختلفاً عن الطلب.")
+    return student, courses
 
 
 def make_payloads(*, student_id: str, degree_id: str, part_id: int, cutoff: int,
@@ -301,10 +320,10 @@ class HttpClient:
         code, payload, _ = self._call("GET", self.config.fastapi_base + "/health", public_health=True)
         return code, payload
 
-    def upstream_get(self, url: str, params: dict) -> dict:
+    def upstream_get(self, url: str, params: dict, *, endpoint="واجهة الجامعة") -> dict:
         code, response, _ = self._call("GET", url, params=params, upstream=True)
         if not 200 <= code < 300:
-            raise ClientError(f"مصدر الجامعة أعاد HTTP {code}.")
+            raise ClientError(f"{endpoint} أعادت HTTP {code} لطلب GET بمعاملات {', '.join(params)}.")
         if response.get("success") is False:
             raise ClientError("مصدر الجامعة أعاد success=false رغم نجاح HTTP.")
         return response
@@ -313,13 +332,13 @@ class HttpClient:
         if not self.config.student_url:
             raise ClientError("ADVISOR_UI_STUDENT_API_URL غير مضبوط في .env.")
         return self.upstream_get(self.config.student_url, mapping_values(self.config.student_params,
-                                   student_id=student_id, part_id=part_id))
+                                   student_id=student_id, part_id=part_id), endpoint="Student API")
 
     def courses(self, student_id: str, degree_id: str, part_id: int) -> dict:
         if not self.config.courses_url:
             raise ClientError("ADVISOR_UI_COURSES_API_URL غير مضبوط في .env.")
         response = self.upstream_get(self.config.courses_url, mapping_values(self.config.courses_params,
-                                     student_id=student_id, degree_id=degree_id, part_id=part_id))
+                                     student_id=student_id, degree_id=degree_id, part_id=part_id), endpoint="Courses API")
         data = response.get("data")
         if not isinstance(data, dict) or not isinstance(data.get("availableCourses"), list) \
                 or not isinstance(data.get("registserRule"), dict):
@@ -331,12 +350,21 @@ class HttpClient:
             raise ClientError("ADVISOR_UI_HISTORY_API_URL غير مضبوط في .env.")
         values = mapping_values(self.config.history_params, part_id=part_id)
         if self.config.history_method == "GET":
-            response = self.upstream_get(self.config.history_url, values)
+            response = self.upstream_get(self.config.history_url, values, endpoint="History API")
         else:
             code, response, _ = self._call("POST", self.config.history_url, data=values, upstream=True)
             if not 200 <= code < 300:
-                raise ClientError(f"مصدر التاريخ أعاد HTTP {code}.")
+                raise ClientError(f"History API أعادت HTTP {code} لطلب POST بمعاملات {', '.join(values)}.")
         data = response.get("data", response)
+        if isinstance(data, dict) and "rows" not in data and "CoursesStatistsic" in data:
+            statistics = data["CoursesStatistsic"]
+            if (not isinstance(statistics, list) or not statistics
+                    or any(not isinstance(row, dict) or str(row.get("PART_ID")) != str(part_id)
+                           for row in statistics)):
+                raise ClientError("History API أعاد إحصاءات فارغة أو سجلات لا تطابق فصل قطع التاريخ.")
+            if any(key in data and str(data[key]) != str(part_id) for key in ("part_id", "PART_ID")):
+                raise ClientError("History API أعاد بيانات فصل مختلف عن الفصل المطلوب.")
+            return {"part_id": part_id, "statistics_row_count": len(statistics)}
         if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
             raise ClientError("History API يجب أن يعيد part_id و rows[].")
         if str(data.get("part_id")) != str(part_id):

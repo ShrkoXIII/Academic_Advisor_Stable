@@ -1,5 +1,6 @@
 import pandas as pd
 
+from src.data.academic_calendar import cumulative_missing_regular_semesters
 from src.paths import (
     CLEAN_STUDENT_STATUS_PATH,
     COURSE_HISTORY_STATE_PATH,
@@ -30,6 +31,18 @@ def attach_plan_context(target, enriched_roster):
         axis=1,
     )
     return target.merge(lookup, on="student_course_id", how="left")
+
+
+def observed_gap_by_target(student_status):
+    """Use only the observed student-degree prefix strictly before each target."""
+    identity = ["student_id", "degree_id"]
+    keys = [*identity, "part_id"]
+    terms = student_status[keys].drop_duplicates().sort_values(keys)
+    by_degree = terms.groupby(identity, sort=False)
+    terms["cumulative_gap"] = by_degree["part_id"].transform(cumulative_missing_regular_semesters)
+    prior_gap = by_degree["cumulative_gap"].shift().astype("Int64")
+    prior_gap.index = pd.MultiIndex.from_frame(terms[keys])
+    return prior_gap
 
 
 def build_feature_tables(train, test, train_roster, test_roster, student_status=None):
@@ -68,7 +81,12 @@ def build_feature_tables(train, test, train_roster, test_roster, student_status=
     test = attach_plan_context(test, test_roster)
     train, test = add_student_history_features(train, test, student_status)
 
+    history = student_status if student_status is not None else pd.concat([train, test], ignore_index=True)
+    gap = observed_gap_by_target(history)
     for frame in [train, test]:
+        # Replace the Cleaning audit's per-spell value only in the model tables.
+        target_keys = pd.MultiIndex.from_frame(frame[["student_id", "degree_id", "part_id"]])
+        frame["observed_gap_semesters"] = gap.reindex(target_keys).array
         frame["part_semester"] = (frame["part_id"] % 10).astype("Int64")
         frame["is_fail"] = frame["final_mark"].lt(50).astype("int64")
 

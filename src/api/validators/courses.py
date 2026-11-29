@@ -7,6 +7,9 @@ from src.recommendation.registration_policy import intersect_credit_bounds
 from .common import ApiError, binding, check_record_identity, identifier, number, part, response_data, sourced
 
 
+ELECTIVE_REQUIREMENT_TYPE_IDS = frozenset({"2", "4", "6"})  # University, faculty, and degree electives.
+
+
 def validate_course_sources(request, catalog, result):
     """Check all source identities and duplicates before candidate filtering."""
     expected = binding(request, "courses")
@@ -47,6 +50,13 @@ def validate_course_sources(request, catalog, result):
     return expected, data, rows, rules, context, policy, selected_catalog
 
 
+def _previous_mark(value, field):
+    """Normalize blank provider values for the optional prior mark."""
+    if isinstance(value, str) and value.strip().casefold() in {"", "null"}:
+        value = None
+    return number(value, field + ".LAST_FINAL_MARK", nullable=True)
+
+
 def _check_source_duplicates(rows):
     """Reject contradictory academic records before eligibility can hide them."""
     numeric = {"COURSE_CREDITS", "ATTEMPTS_COUNT", "CREDITS_COUNT", "REQUIREMENT_PASSED_CREDITS",
@@ -54,11 +64,11 @@ def _check_source_duplicates(rows):
     counts = {"ATTEMPTS_COUNT", "YEAR_ORDER", "SEMESTER_ORDER", "LAST_REGISTER_SEMESTER_ID"}
     identifiers = {"COURSE_ID", "REQUIREMENT_TYPE_ID", "REQUIREMENT_ID"}
     fields = numeric | identifiers | {"COURSE_NAME_SL", "IS_REQUESTABLE", "ALLOW_REGISTER",
-                                      "STATUS_REASON_CODE", "FINISH_STATUS"}
+                                      "STATUS_REASON_CODE", "LAST_FINISH_STATUS"}
     seen = {}
-    for row in rows:
+    for index, row in enumerate(rows):
         course = identifier(row.get("COURSE_ID"), "COURSE_ID")
-        comparison = {}
+        comparison = {"LAST_FINAL_MARK": _previous_mark(row.get("LAST_FINAL_MARK"), f"availableCourses[{index}]")}
         for key in fields:
             value = row.get(key)
             if value is not None and key in numeric:
@@ -120,20 +130,21 @@ def validate_previous_course_status(raw, values, field, expected, context, polic
                 raise
             raise ApiError("INVALID_STATUS", "Previous course status is unsupported.", field=field) from None
     if raw.get("LAST_REGISTER_SEMESTER_ID") is not None:
-        previous = part(raw["LAST_REGISTER_SEMESTER_ID"], field + ".LAST_REGISTER_SEMESTER_ID")
-        if previous >= expected["part_id"]:
-            raise ApiError("FUTURE_SOURCE", "Prior course status must precede the target.", field=field)
-        if attempts == 0:
+        latest = part(raw["LAST_REGISTER_SEMESTER_ID"], field + ".LAST_REGISTER_SEMESTER_ID")
+        if latest > expected["part_id"]:
+            raise ApiError("FUTURE_SOURCE", "Latest registration cannot follow the target semester.", field=field)
+        if latest < expected["part_id"] and attempts == 0:
             raise ApiError("CONFLICTING_STATUS", "Zero previous attempts cannot include a prior registration semester.", field=field)
+    try:
+        actual = normalize_previous_status(raw.get("LAST_FINISH_STATUS"), official=True)
+    except ValueError:
+        raise ApiError("INVALID_STATUS", "Official previous course status is unsupported.", field=field) from None
     if attempts == 0:
-        if raw.get("FINISH_STATUS") is not None or (supplied is not None and status != "NEW"):
+        if (actual != "UNKNOWN" or _previous_mark(raw.get("LAST_FINAL_MARK"), field) is not None
+                or (supplied is not None and status != "NEW")):
             raise ApiError("CONFLICTING_STATUS", "Zero previous attempts cannot include a previous outcome.", field=field)
         status = "NEW"
-    elif raw.get("FINISH_STATUS") is not None:
-        try:
-            actual = normalize_previous_status(raw["FINISH_STATUS"], official=True)
-        except ValueError:
-            raise ApiError("INVALID_STATUS", "Official course status is unsupported.", field=field) from None
+    elif actual != "UNKNOWN":
         if status is not None and status != actual:
             raise ApiError("CONFLICTING_STATUS", "Course status sources conflict.", field=field)
         status = actual
@@ -191,13 +202,11 @@ def check_candidate_duplicate(record, reason, seen, field):
 
 
 def validate_course_rules(data, rules, policy, result):
-    """Check load rules before optional and previous-attempt interpretations."""
+    """Check load rules, elective permission, and the previous-attempt scope."""
     rule_values = _rules(rules, policy)
     optional_flag = data.get("allowRegisterAllOptional")
     if not isinstance(optional_flag, str) or optional_flag not in {"Y", "N"}:
         raise ApiError("INVALID_OPTIONAL_FLAG", "allowRegisterAllOptional must be Y or N.")
-    if optional_flag == "Y" and (policy is None or policy.get("allow_register_all_optional_confirmed") is not True):
-        result.add(ApiError("UNRESOLVED_OPTIONAL_POLICY", "Optional registration permission requires a confirmed interpretation."))
     if policy is not None and policy.get("attempts_scope_confirmed") is not True:
         result.add(ApiError("UNRESOLVED_ATTEMPT_SCOPE", "Previous-attempt counting must match the training contract."))
     return rule_values, optional_flag

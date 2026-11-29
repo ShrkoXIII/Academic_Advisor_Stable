@@ -54,11 +54,12 @@ def predict_observed_plan(engine, snapshot, courses, *, history_as_of_part):
             "projected_gpa_method": "standard_additive_without_repeat_replacement"}
 
 
-def attach_actual_outcomes(forecast, actual):
+def join_actual_outcomes(identity, courses, actual):
+    """Validate and join recorded outcomes to registered courses for display or evaluation."""
     if (actual.get("finalized") is not True or not isinstance(actual.get("source"), str)
             or not actual["source"].strip()):
         raise ValueError("Actual outcomes require a source and explicit finalization.")
-    for key, expected in forecast["identity"].items():
+    for key, expected in identity.items():
         if str(actual.get(key)) != str(expected):
             raise ValueError("Actual outcomes do not match the forecast identity.")
     columns = ["course_id", "actual_mark", "actual_points"]
@@ -71,7 +72,7 @@ def attach_actual_outcomes(forecast, actual):
         results["course_id"] = clean_id(results["course_id"])
         if results.course_id.isna().any() or results.course_id.duplicated().any():
             raise ValueError("Actual course IDs must be known and unique.")
-        expected = forecast["courses"].set_index("course_id").course_credits
+        expected = courses.set_index("course_id").course_credits
         for row in results.to_dict("records"):
             if (row["course_id"] not in expected.index
                     or _payload_number(row["course_credits"], "course_credits", nonnegative=True)
@@ -84,9 +85,7 @@ def attach_actual_outcomes(forecast, actual):
             known = results[key].dropna()
             if not np.isfinite(known).all() or not known.between(0, maximum).all():
                 raise ValueError("Actual marks or points are outside the source contract.")
-    joined = forecast["courses"].merge(results[columns], on="course_id", how="left", validate="one_to_one")
-    joined["mark_error"] = joined.predicted_mark - joined.actual_mark
-    joined["points_error"] = joined.expected_points - joined.actual_points
+    joined = courses.merge(results[columns], on="course_id", how="left", validate="one_to_one")
     official = {}
     for key in ("semester_gpa", "cumulative_gpa"):
         value = actual.get(key)
@@ -94,6 +93,13 @@ def attach_actual_outcomes(forecast, actual):
         if number is not None and not 0 <= number <= 4:
             raise ValueError("Official GPA must be finite and within zero to four.")
         official[key] = number
+    return joined, official
+
+
+def attach_actual_outcomes(forecast, actual):
+    joined, official = join_actual_outcomes(forecast["identity"], forecast["courses"], actual)
+    joined["mark_error"] = joined.predicted_mark - joined.actual_mark
+    joined["points_error"] = joined.expected_points - joined.actual_points
     errors = joined.mark_error.dropna()
     complete = joined.actual_points.notna().all()
     course_gpa = (float((joined.course_credits * joined.actual_points).sum() / joined.course_credits.sum())

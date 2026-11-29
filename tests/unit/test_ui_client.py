@@ -64,6 +64,13 @@ class FakeSession:
         return next(self.responses)
 
 
+def test_upstream_http_error_names_endpoint_and_parameter_keys(config):
+    client = HttpClient(config, session=FakeSession([FakeResponse(400, {})]))
+    with pytest.raises(ClientError, match=r"Student API.*HTTP 400.*GET.*studentId, semesterId") as error:
+        client.student("private-student-id", 20251)
+    assert "private-student-id" not in str(error.value)
+
+
 def test_term_cutoff():
     assert previous_academic_part(20262) == 20261
     assert previous_academic_part(20261) == 20253
@@ -148,6 +155,19 @@ def test_history_get_accepts_semester_delta_only(config):
     assert fake.calls[0][2]["params"] == {"part_id": "20261"}
 
 
+def test_history_accepts_raw_university_statistics_for_cutoff_check(config):
+    fake = FakeSession([FakeResponse(200, {"success": True, "data": {
+        "CoursesStatistsic": [{"PART_ID": "20251", "COURSE_ID": "57.111"}],
+    }})])
+    assert HttpClient(config, fake).frozen_history(20251) == {"part_id": 20251, "statistics_row_count": 1}
+
+
+def test_history_rejects_raw_statistics_for_another_cutoff(config):
+    fake = FakeSession([FakeResponse(200, {"data": {"CoursesStatistsic": [{"PART_ID": "20251"}]}})])
+    with pytest.raises(ClientError):
+        HttpClient(config, fake).frozen_history(20243)
+
+
 def test_history_can_use_post_but_must_match_part(config):
     fake = FakeSession([FakeResponse(200, {"part_id": 20262, "rows": []})])
     client = HttpClient(replace(config, history_method="POST"), fake)
@@ -158,12 +178,41 @@ def test_history_can_use_post_but_must_match_part(config):
 
 
 def test_context_missing_is_empty_and_existing_does_not_forge(tmp_path, config):
-    assert load_context(config) == ({}, {})
+    identity = {"student_id": "S", "degree_id": "D", "part_id": 20251}
+    assert load_context(config, **identity) == ({}, {})
     context = tmp_path / "context.json"
     context.write_text('{"student":{"student_values":{}},"courses":{"registration_policy":null}}', encoding="utf8")
-    left, right = load_context(replace(config, context_file=context))
+    left, right = load_context(replace(config, context_file=context), **identity)
     assert left["student_values"] == {}
     assert right["registration_policy"] is None
+
+
+def test_load_context_preserves_bound_supplements(tmp_path, config):
+    identity = {"student_id": "S", "degree_id": "D", "part_id": 20251}
+    gpa_credits = {"value": 42, "as_of_part": 20243, "source": "synthetic registrar"}
+    previous_status = {"value": "F", "as_of_part": 20243, "source": "synthetic registrar"}
+    student = {"student_values": {"current_gpa_credits": gpa_credits}}
+    courses = {"previous_course_statuses": {"C": previous_status}}
+    context = tmp_path / "context.json"
+    context.write_text(json.dumps({"identity": dict(identity, part_id="20251"),
+                                  "student": student, "courses": courses}), encoding="utf-8-sig")
+
+    assert load_context(replace(config, context_file=context), **identity) == (student, courses)
+
+
+@pytest.mark.parametrize("changes", [None, {"student_id": "other-student"},
+                                     {"degree_id": "other-degree"}, {"part_id": 20252}])
+def test_load_context_rejects_unbound_or_mismatched_supplements(tmp_path, config, changes):
+    identity = {"student_id": "S", "degree_id": "D", "part_id": 20251}
+    context_data = {"student": {"student_values": {"current_gpa_credits": {
+        "value": 42, "as_of_part": 20243, "source": "synthetic registrar"}}}}
+    if changes is not None:
+        context_data["identity"] = {**identity, **changes}
+    context = tmp_path / "context.json"
+    context.write_text(json.dumps(context_data), encoding="utf-8")
+
+    with pytest.raises(ClientError, match="ملف السياق"):
+        load_context(replace(config, context_file=context), **identity)
 
 
 def test_upstream_http_failure_is_private(config):

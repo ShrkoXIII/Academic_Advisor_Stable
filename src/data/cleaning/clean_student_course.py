@@ -13,6 +13,8 @@ from src.paths import (
 
 
 REGISTER_STATUSES = ["R", "E"]
+ATTEMPT_FINISH_STATUSES = {"W", "F", "FE", "P"}
+LAST_EXCLUDED_PART = 20193
 FINISH_STATUS_MAP = {
     "F": "fail",
     "FE": "fail",
@@ -26,13 +28,17 @@ def clean_student_course(df):
 
     df["register_status"] = (df["register_status"].astype("string").str.strip().str.upper())
 
-    df = df[df["register_status"].isin(REGISTER_STATUSES)].copy()
-
-    df["finish_status"] = (df["finish_status"].astype("string").str.strip().str.upper()
-    )
-
+    df["finish_status"] = df["finish_status"].astype("string").str.strip().str.upper()
     # Unparseable semester values have no usable temporal key; never infer one.
-    df["part_id"] = pd.to_numeric(df["part_id"], errors="coerce").astype("Int64")
+    df["part_id"] = pd.to_numeric(df["part_id"], errors="coerce")
+    # Registered rows keep their existing key checks before the training cutoff.
+    # Extra records identified by finish status are needed only in-window.
+    registered = df["register_status"].isin(REGISTER_STATUSES)
+    finish_in_window = df["finish_status"].isin(ATTEMPT_FINISH_STATUSES) & df["part_id"].gt(
+        LAST_EXCLUDED_PART
+    )
+    df = df.loc[registered | finish_in_window].copy()
+    df["part_id"] = df["part_id"].astype("Int64")
 
     id_columns = [
         "student_course_id",
@@ -54,10 +60,18 @@ def clean_student_course(df):
 
     if df["student_course_id"].duplicated().any():
         raise ValueError("Duplicate student_course_id")
-    if df.duplicated(["student_id", "course_id", "part_id"]).any():
-        raise ValueError("Duplicate student_id + course_id + part_id")
 
-    df = df[df["part_id"] > 20193].copy()
+    df = df[df["part_id"] > LAST_EXCLUDED_PART].copy()
+
+    # The extract has no within-term timestamps. The normalized registration ID
+    # breaks semester ties reproducibly, without claiming chronological precision.
+    df = df.sort_values(["student_id", "course_id", "part_id", "student_course_id"])
+    attempts = df.groupby(["student_id", "degree_id", "course_id"], sort=False)
+    df["attempt_number"] = (attempts.cumcount() + 1).astype("Int64")
+
+    # Finish-only records advance the counter. Supervised outcomes still require
+    # a registered course under the existing outcome selection policy.
+    df = df.loc[df["register_status"].isin(REGISTER_STATUSES)].copy()
 
     df["final_mark"] = to_integer(df["final_mark"])
     df["points"] = to_float(df["points"])
@@ -69,18 +83,6 @@ def clean_student_course(df):
     in_columns = ["in_agpa", "in_gpa", "in_credits"]
     for column in in_columns:
         df[column] = df[column].astype("string").str.strip().str.upper()
-    df = df.sort_values(
-        ["student_id", "course_id", "part_id"],
-        kind="stable",
-    ).reset_index(drop=True)
-
-    attempts = df.groupby(
-        ["student_id", "course_id"],
-        dropna=False,
-        sort=False,
-    )
-    df["attempt_number"] = (attempts.cumcount() + 1).astype("Int64")
-
     df = df[df["finish_status"].isin(FINISH_STATUS_MAP)].copy()
     df["course_outcome_status"] = df["finish_status"].map(FINISH_STATUS_MAP)
     rows_with_n = df[in_columns].eq("N").any(axis=1)

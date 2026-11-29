@@ -1,11 +1,12 @@
 """Map verified course sources into candidate records and registration policies."""
+from decimal import Decimal
 import json
 
-from src.recommendation.registration_policy import requirement_group_cap
+from src.recommendation.registration_policy import remaining_requirement_credits, requirement_group_cap
 
 from ..validators.common import ApiError, ValidationResult
 from ..validators.courses import (
-    check_candidate_duplicate, validate_course_catalog,
+    ELECTIVE_REQUIREMENT_TYPE_IDS, check_candidate_duplicate, validate_course_catalog,
     validate_course_fields, validate_course_rules, validate_course_sources, validate_group_policy,
     validate_previous_course_status,
 )
@@ -28,8 +29,13 @@ def adapt_courses(request, *, catalog=None):
                 result.add(error)
         result.summary["candidate_count"] = len(candidates)
         rule_values, optional_flag = validate_course_rules(data, rules, policy, result)
+        completion_groups = []
+        if optional_flag == "Y":
+            completion_groups = sorted({row["requirement_group_id"] for row in candidates
+                                        if row["plan_requirement_type_id"] in ELECTIVE_REQUIREMENT_TYPE_IDS})
         result.normalized = {"candidates": sorted(candidates, key=lambda row: row["course_id"]),
                              "requirement_group_policies": group_policies, "registration_rules": rule_values,
+                             "completion_overflow_group_ids": completion_groups,
                              "allow_register_all_optional": optional_flag, "registration_policy": policy}
     except ApiError as error:
         result.add(error)
@@ -51,9 +57,12 @@ def _course(raw, index, expected, context, policy, catalog, candidates, seen, gr
     status, reason = validate_previous_course_status(raw, values, field, expected, context, policy, result)
     record["previous_course_status"] = status
     validate_course_catalog(values, catalog, field, result)
-    mode, overflow = validate_group_policy(values, policy, field, result)
-    if mode in ("strict_remaining", "approved_overflow", "unbounded"):
-        group_policies[group_id] = requirement_group_cap(mode, maximum, passed, overflow)
+    if values["requirement"] in ELECTIVE_REQUIREMENT_TYPE_IDS:
+        group_policies[group_id] = remaining_requirement_credits(maximum, overflow=Decimal(0), completed=passed)
+    else:
+        mode, overflow = validate_group_policy(values, policy, field, result)
+        if mode in ("strict_remaining", "approved_overflow", "unbounded"):
+            group_policies[group_id] = requirement_group_cap(mode, maximum, passed, overflow)
     if check_candidate_duplicate(record, reason, seen, field):
         result.summary["duplicate_count"] += 1
         return

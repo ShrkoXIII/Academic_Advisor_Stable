@@ -112,6 +112,10 @@ def create_app(*, settings=None, service=None):
     def diagnostic(result):
         return JSONResponse(status_code=result.http_status, content=json_safe(result.public()))
 
+    def recommendation_body(result):
+        metadata = result["metadata"]
+        return {**result, "part_id": metadata["part_id"], "history_as_of_part": metadata["history_as_of_part"]}
+
     @app.get("/health")
     async def health():
         return api.health()
@@ -128,15 +132,16 @@ def create_app(*, settings=None, service=None):
     @app.post("/api/v1/recommendations", dependencies=[Depends(service_auth)])
     async def recommend(body: RecommendationRequest):
         result = await run_in_threadpool(api.recommend, body.model_dump())
-        return JSONResponse(content=json_safe(result))
+        return JSONResponse(content=json_safe(recommendation_body(result)))
 
     def input_response(state, *, lookup=False):
         headers = {"X-Request-ID": state["request_id"]}
-        if state["status"] == "completed" and not lookup:
-            return JSONResponse(content=json_safe(state["result"]), headers=headers)
         public = {key: state[key] for key in ("request_id", "status", "received", "missing")}
         if state["status"] == "completed":
-            public["result"] = state["result"]
+            result = recommendation_body(state["result"])
+            if not lookup:
+                return JSONResponse(content=json_safe(result), headers=headers)
+            public["result"] = result
             status_code = 200
         elif state["status"] == "failed":
             public["error"] = state["error"]

@@ -3,6 +3,7 @@ import importlib
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from decimal import Decimal
 import json
 from pathlib import Path
 import subprocess
@@ -257,6 +258,46 @@ def test_decimal_tenths_at_maximum_grade_points_are_feasible_and_scoreable(tmp_p
     assert plan["total_credits"] == pytest.approx(.3)
     assert plan["expected_plan_gpa"] == pytest.approx(4)
     assert plan["projected_cumulative_gpa"] == pytest.approx((150 + 1.2) / 60.3)
+
+
+@pytest.mark.parametrize("remaining,course_credits,allowed,expected_count", [
+    ("8", ("3", "3", "3"), True, 1),
+    ("8", ("3", "3", "3"), False, 0),
+    ("8", ("3", "3", "3", "3"), True, 0),
+    ("8", ("5", "4", "3"), True, 1),
+    ("8", ("4", "4", "4"), True, 0),
+    ("0.8", ("0.3", "0.3", "0.3"), True, 1),
+    ("0", ("3",), True, 0),
+])
+def test_completion_overflow_checks_whole_course_subsets(tmp_path, remaining, course_credits, allowed, expected_count):
+    engine = evaluation_engine(engine_api().TwoStagePlanRecommender, tmp_path)
+    target = sum(Decimal(value) for value in course_credits)
+    student, request = ready_payloads(size=len(course_credits), target=target)
+    for candidate, credits in zip(student["candidates"], course_credits):
+        candidate.update(requirement_group_id="elective", course_credits=credits)
+    request["requirement_group_policies"] = {"elective": remaining}
+    if allowed:
+        request["completion_overflow_group_ids"] = ["elective"]
+    assert recommend(engine, student, request)["metadata"]["feasible_plan_count"] == expected_count
+
+
+def test_completion_overflow_policy_is_scoped_and_fingerprinted(tmp_path):
+    engine = evaluation_engine(engine_api().TwoStagePlanRecommender, tmp_path)
+    student, request = ready_payloads(size=3, target=9)
+    for candidate in student["candidates"]:
+        candidate["requirement_group_id"] = "trimmed"
+    request["requirement_group_policies"] = {"trimmed": "8", "another": "8"}
+    omitted = recommend(engine, student, request)
+    empty = recommend(engine, student, {**request, "completion_overflow_group_ids": []})
+    other_only = recommend(engine, student, {**request, "completion_overflow_group_ids": ["another"]})
+    enabled = recommend(engine, student, {**request, "completion_overflow_group_ids": [" trimmed ", "another"]})
+    reordered = recommend(engine, student, {**request, "completion_overflow_group_ids": ["another", "trimmed"]})
+    assert empty == omitted
+    assert other_only["metadata"]["feasible_plan_count"] == 0
+    assert enabled["metadata"]["feasible_plan_count"] == 1
+    assert enabled["metadata"]["completion_overflow_group_ids"] == ["another", "trimmed"]
+    assert enabled["metadata"]["input_sha256"] != omitted["metadata"]["input_sha256"]
+    assert reordered == enabled
 
 
 def test_identity_shortlist_and_input_hash_are_stable_under_candidate_order(tmp_path):

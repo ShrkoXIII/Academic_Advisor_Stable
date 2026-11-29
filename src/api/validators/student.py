@@ -15,8 +15,14 @@ from .common import ApiError, binding, check_record_identity, identifier, number
 DIRECT = {"faculty_id": "FACULTY_ID", "grade_version_id": "GRADE_VERSION_ID",
           "start_agpa_points": "START_AGPA_POINTS", "start_total_in_courses": "START_TOTAL_IN_COURSES",
           "start_total_in_credits": "START_TOTAL_IN_CREDITS", "degree_credits_count": "DEGREE_CREDITS_COUNT"}
-SOURCED_FIELDS = {"current_gpa_credits", "prior_total_reg_courses", "prior_total_reg_credits",
-                 "prior_total_fail_courses", "prior_total_fail_credits", "prior_registered_semesters"}
+PRIOR_TOTAL_FIELDS = {
+    "prior_total_reg_courses": "TOTAL_REG_COURSES",
+    "prior_total_reg_credits": "TOTAL_REG_CREDITS",
+    "prior_total_fail_courses": "TOTAL_FAIL_COURSES",
+    "prior_total_fail_credits": "TOTAL_FAIL_CREDITS",
+    "prior_registered_semesters": "REG_TOTAL_SEMESTERS",
+}
+SOURCED_FIELDS = {"current_gpa_credits", *PRIOR_TOTAL_FIELDS}
 COUNTS = {"start_total_in_courses", "prior_total_reg_courses", "prior_total_fail_courses", "prior_registered_semesters"}
 
 
@@ -30,8 +36,12 @@ def extract_student_info(request, result):
     if not isinstance(info, Mapping) or not isinstance(histories, list):
         raise ApiError("INVALID_STUDENT_SHAPE", "Student degree information and summary rows are required.")
     check_record_identity(info, expected, required=True)
+    academic_info = data.get("studentAcademicInfo", info)
+    if not isinstance(academic_info, Mapping):
+        raise ApiError("INVALID_STUDENT_SHAPE", "studentAcademicInfo must be a record.", field="studentAcademicInfo")
+    check_record_identity(academic_info, expected)
     result.checks["identity"] = "payload_verified"
-    return expected, info, histories
+    return expected, info, academic_info, histories
 
 
 def student_field_value(info, key, source):
@@ -69,14 +79,10 @@ def validate_student_supplements(values):
         raise ApiError("UNSUPPORTED_SUPPLEMENT", "Only documented student supplement fields are accepted.")
 
 
-def missing_student_supplement(key, context, official_credits, result):
-    """Preserve the distinction between an unavailable value and an invalid GPA denominator."""
+def missing_student_supplement(key, official_credits, result):
+    """Record unfilled supplement fields for the input diagnostics."""
     if key in {"current_gpa_credits", "prior_total_reg_credits"} and official_credits is not None:
         return
-    if key == "current_gpa_credits" and context.get("total_reg_credits_source") is None:
-        raise ApiError("GPA_DENOMINATOR_TEMPORALLY_AMBIGUOUS",
-                       "Establish TOTAL_REG_CREDITS timing and university counting rules, or supply a sourced beginning-of-semester GPA-credit override.",
-                       field=key)
     result.unavailable_fields.append(key)
 
 
@@ -101,15 +107,21 @@ def validate_student_source_match(info, key, numeric_value, mapped_value):
         raise ApiError("CONFLICTING_STUDENT_SOURCE", "Beginning-of-semester student sources conflict.", field=key)
 
 
-def _official_gpa_credits(info, evidence, expected):
-    """Validate trusted PHP timing/rule attestation and reconcile its exact credits.
-
-    The subtraction is part of the additive accounting proof. Keeping it here
-    avoids validating the same credit inputs twice or changing their meaning.
-    """
-    if evidence is None:
-        return None, None
+def _official_gpa_credits(info, evidence, expected, *, use_degree_default=False):
+    """Resolve GPA credits from the current degree contract or explicit timing evidence."""
     field = "current_gpa_credits"
+    if evidence is None:
+        if not use_degree_default:
+            return None, None
+        if info.get("TOTAL_REG_CREDITS") is None:
+            raise ApiError(
+                "GPA_DENOMINATOR_TEMPORALLY_AMBIGUOUS",
+                "Supply student_api_response.data.studentDegreeInfo.TOTAL_REG_CREDITS or a sourced "
+                "integration_context.student_values.current_gpa_credits with as_of_part set to the "
+                "immediately preceding academic semester.",
+                field=field,
+            )
+        return student_field_value(info, field, "TOTAL_REG_CREDITS"), "studentDegreeInfo.TOTAL_REG_CREDITS"
     if (not isinstance(evidence, Mapping)
             or not isinstance(evidence.get("source"), str) or not evidence["source"].strip()
             or not isinstance(evidence.get("rules_reference"), str) or not evidence["rules_reference"].strip()):

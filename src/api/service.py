@@ -360,6 +360,8 @@ class ApiService:
                                                    for key, cap in type_caps.items()],
                           "requirement_group_policies": group_caps,
                           "max_new_courses": rules["MAX_NEW_COURSES"]}
+        if courses.normalized["completion_overflow_group_ids"]:
+            engine_request["completion_overflow_group_ids"] = courses.normalized["completion_overflow_group_ids"]
         if engine_request["allowed_withdrawn_repeat_credits"] is None:
             engine_request.pop("allowed_withdrawn_repeat_credits")
         return engine_request

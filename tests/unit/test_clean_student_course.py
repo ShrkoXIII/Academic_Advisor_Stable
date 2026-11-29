@@ -160,16 +160,66 @@ def test_attempts_are_numbered_per_student_and_course_after_chronological_sort(
     assert result["student_course_id"].tolist() == ["10", "20", "30", "40", "50"]  # NOTE: final ordering is student, course, semester, then course-row ID.
 
 
-def test_duplicate_student_course_semester_raises_value_error(valid_course_row):
-    raw = pd.DataFrame(
-        [
-            _course_row(valid_course_row, student="S1", course="C1", part=20221, course_row_id="20", finish="P"),
-            _course_row(valid_course_row, student="S1", course="C1", part=20221, course_row_id="10", finish="F"),
-        ]
-    )
+@pytest.mark.parametrize(
+    "registration,finish,next_attempt",
+    [
+        (" r ", None, 2),
+        (" e ", "I", 2),
+        (None, " w ", 2),
+        ("D", " f ", 2),
+        ("M", " fe ", 2),
+        ("X", " p ", 2),
+        (" e ", "p", 2),
+        ("D", "FA", 1),
+        ("F", "R", 1),
+        (None, None, 1),
+    ],
+)
+def test_prior_unmarked_record_counts_once_if_either_status_qualifies(
+    valid_course_row, registration, finish, next_attempt
+):
+    prior = dict(valid_course_row, **{
+        "Student Course ID": "10", "Part ID": 20221, "Final Mark": None,
+        "Register Status": registration, "Finish Status": finish,
+    })
+    result = course_module.clean_student_course(pd.DataFrame([valid_course_row, prior]))
+    assert result.loc[result.student_course_id.eq("1001"), "attempt_number"].item() == next_attempt
 
-    with pytest.raises(ValueError, match="student_id.*course_id.*part_id"):
-        course_module.clean_student_course(raw)
+
+def test_attempts_use_degree_and_distinct_source_ids_for_same_term(valid_course_row):
+    def record(row_id, degree):
+        return dict(valid_course_row, **{"Student Course ID": row_id, "Degree ID": degree})
+
+    raw = pd.DataFrame([record("20", "D1"), record("30", "D2"), record(" 10.0 ", "D1")])
+    for rows in [raw, raw.iloc[::-1]]:
+        result = course_module.clean_student_course(rows)
+        assert result.set_index("student_course_id").attempt_number.to_dict() == {
+            "10": 1, "20": 2, "30": 1,
+        }
+
+
+def test_repeated_finish_only_source_id_is_rejected(valid_course_row):
+    prior = dict(valid_course_row, **{
+        "Student Course ID": "10", "Part ID": 20221, "Register Status": "D", "Finish Status": "W",
+    })
+    with pytest.raises(ValueError, match="Duplicate student_course_id"):
+        course_module.clean_student_course(pd.DataFrame([prior, prior, valid_course_row]))
+
+
+def test_pre_window_attempts_do_not_enter_the_training_counter(valid_course_row):
+    prior = dict(valid_course_row, **{"Student Course ID": "10", "Part ID": 20193})
+    finish_only = dict(prior, **{"Register Status": "D", "Finish Status": "W"})
+    missing_id = dict(finish_only, **{"Student Course ID": None})
+    result = course_module.clean_student_course(
+        pd.DataFrame([valid_course_row, prior, finish_only, missing_id])
+    )
+    assert result.attempt_number.tolist() == [1]
+
+
+def test_pre_window_registered_row_still_requires_a_unique_id(valid_course_row):
+    prior = dict(valid_course_row, **{"Part ID": 20193})
+    with pytest.raises(ValueError, match="Duplicate student_course_id"):
+        course_module.clean_student_course(pd.DataFrame([valid_course_row, prior]))
 
 
 def test_withdrawn_counts_as_attempt_before_removal(

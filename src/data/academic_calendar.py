@@ -31,3 +31,18 @@ def count_regular_semesters_between(previous_part_id, current_part_id):
         + sum(semester < current_semester for semester in REGULAR_SEMESTERS)
         - sum(semester <= previous_semester for semester in REGULAR_SEMESTERS)
     )
+
+
+def cumulative_missing_regular_semesters(part_ids):
+    """Return the running count of absent regular terms through each ordered status."""
+    gaps = []
+    missing = 0
+    previous_part = None
+    for part_id in part_ids:
+        if previous_part is not None:
+            missing += count_regular_semesters_between(previous_part, part_id)
+        else:
+            is_regular_semester(part_id)
+        gaps.append(missing)
+        previous_part = part_id
+    return gaps

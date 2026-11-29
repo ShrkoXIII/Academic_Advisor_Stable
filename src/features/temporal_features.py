@@ -273,30 +273,34 @@ def build_temporal_course_history( ## make sure their is no leackage then calcul
 
 
 def compute_student_gpa_history(student_status):
-    """Pure enrolled-GPA shifts shared by full status and partial API summaries.
+    """Shift enrolled GPAs within each student and degree.
 
     Missing earlier history stays unknown. A supplied last_enrolled_gpa retains
     cleaning's existing initial-history fallback; absent values use the shifts.
     """
-    required = {"student_status_id", "student_id", "part_id", "semester_reg_courses", "gpa_points"}
+    required = {
+        "student_status_id", "student_id", "degree_id", "part_id",
+        "semester_reg_courses", "gpa_points",
+    }
     if not required.issubset(student_status.columns):
         raise ValueError("Incomplete student GPA history columns.")
     semester = student_status.drop_duplicates("student_status_id").sort_values(
         ["student_id", "part_id", "student_status_id"],
         kind="stable",
     ).copy()
+    history_groups = [semester["student_id"], semester["degree_id"]]
     registered = semester["semester_reg_courses"].gt(0)
     computed_previous = (
         semester["gpa_points"].where(registered)
-        .groupby(semester["student_id"], sort=False).ffill()
-        .groupby(semester["student_id"], sort=False).shift(1)
+        .groupby(history_groups, sort=False).ffill()
+        .groupby(history_groups, sort=False).shift(1)
     )
     semester["gpa_prev_1"] = (semester["last_enrolled_gpa"].combine_first(computed_previous)
                               if "last_enrolled_gpa" in semester else computed_previous)
     semester["gpa_prev_2"] = (
         semester["gpa_prev_1"].where(registered)
-        .groupby(semester["student_id"], sort=False).ffill()
-        .groupby(semester["student_id"], sort=False).shift(1)
+        .groupby(history_groups, sort=False).ffill()
+        .groupby(history_groups, sort=False).shift(1)
     )
     semester["gpa_trend_delta"] = (
         semester["gpa_prev_1"] - semester["gpa_prev_2"]

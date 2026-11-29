@@ -74,6 +74,8 @@ def _input_fingerprint(prepared, top_k):
     }
     if constraints.requirement_group_policies is not None:
         document["constraints"]["requirement_group_policies"] = constraints.requirement_group_policies
+    if constraints.completion_overflow_group_ids:
+        document["constraints"]["completion_overflow_group_ids"] = constraints.completion_overflow_group_ids
     if constraints.max_new_courses is not None:
         document["constraints"]["max_new_courses"] = constraints.max_new_courses
     canonical = json.dumps(_json_value(document), sort_keys=True, ensure_ascii=False,
@@ -273,6 +275,8 @@ class TwoStagePlanRecommender:
         }
         if constraints.requirement_group_policies is not None:
             metadata["requirement_group_remaining_credits"] = constraints.requirement_group_policies
+        if constraints.completion_overflow_group_ids:
+            metadata["completion_overflow_group_ids"] = constraints.completion_overflow_group_ids
         if constraints.max_new_courses is not None:
             metadata["max_new_courses"] = constraints.max_new_courses
         return {"status": "ok" if recommendations else "no_feasible_plan",

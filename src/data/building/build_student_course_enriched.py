@@ -32,6 +32,7 @@ def main():
         validate="many_to_one",
         suffixes=("_course", "_status"),
     )
+    status_matches = len(df)
     df = df.merge(
         plan,
         on=PLAN_KEYS,
@@ -45,8 +46,15 @@ def main():
     df.to_parquet(STUDENT_COURSE_ENRICHED_PATH, index=False)
 
     print("Rows:", len(df))
-    print("Status match rate: 100.00%")
-    print("Plan match rate:", round(df["plan_match"].mean() * 100, 4), "%")
+    plan_matches = int(df["plan_match"].sum())
+    print(
+        f"Student status: {status_matches} matched, "
+        f"{len(courses) - status_matches} unmatched out of {len(courses)} course rows"
+    )
+    print(
+        f"Current curriculum: {plan_matches} matched, "
+        f"{len(df) - plan_matches} unmatched out of {len(df)} enriched rows"
+    )
     print("Saved:", STUDENT_COURSE_ENRICHED_PATH)
 
 

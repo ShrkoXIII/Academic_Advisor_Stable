@@ -5,12 +5,17 @@ import pandas as pd
 
 from src import paths
 from src.api.schemas import RecommendationRequest
-from src.api.catalog import load_catalog
+from src.data.cleaning.clean_student_course import FINISH_STATUS_MAP, REGISTER_STATUSES
+from src.data.cleaning.cleaning_utils import clean_id
 from src.evaluation.local_course_inputs import normalize_registered_courses
-from src.recommendation.inputs import _payload_id, _payload_part
+from src.evaluation.observed_plan import join_actual_outcomes
+from src.recommendation.inputs import _payload_id, _payload_number, _payload_part
 
 
-def combine_request(student_id, degree_id, part_id, cutoff, credits,
+REGISTRATION_COLUMNS = ["course_id", "course_name", "course_credits"]
+
+
+def combine_request(student_id, degree_id, part_id, cutoff,
                     student, courses, student_context, courses_context):
     context = deepcopy(student_context)
     for key, value in courses_context.items():
@@ -23,7 +28,9 @@ def combine_request(student_id, degree_id, part_id, cutoff, credits,
         else:
             context[key] = deepcopy(value)
     identity = {"student_id": student_id, "degree_id": degree_id, "part_id": part_id}
-    request = {**identity, "history_as_of_part": cutoff, "target_credits": credits, "top_k": 3,
+    rules = courses["data"]["registserRule"]
+    request = {**identity, "history_as_of_part": cutoff,
+        "target_credits": rules["MAX_CREDITS"], "top_k": 1,
         "mode": "normal", "student_api_response": student, "courses_api_response": courses,
         "source_contexts": {"student": identity.copy(), "courses": identity.copy()},
         "integration_context": context}
@@ -31,21 +38,11 @@ def combine_request(student_id, degree_id, part_id, cutoff, credits,
     return request
 
 
-def comparison_rows(result, observed):
-    rows = []
-    if observed is not None:
-        summary = observed["summary"]
-        rows.append({"plan": "Actual registered plan", "credits": summary["total_credits"],
-            "predicted_semester_gpa": summary["expected_plan_gpa"],
-            "predicted_cumulative_gpa": summary["projected_cumulative_gpa"],
-            "actual_semester_gpa": observed.get("official_semester_gpa"),
-            "actual_cumulative_gpa": observed.get("official_cumulative_gpa")})
-    for plan in result.get("recommendations", []):
-        rows.append({"plan": f"Top {plan['rank']}", "credits": plan["total_credits"],
-            "predicted_semester_gpa": plan["expected_plan_gpa"],
-            "predicted_cumulative_gpa": plan["projected_cumulative_gpa"],
-            "actual_semester_gpa": None, "actual_cumulative_gpa": None})
-    return rows
+def course_table(rows, mark_column):
+    columns = [*REGISTRATION_COLUMNS, mark_column, "fail_probability"]
+    table = pd.DataFrame(rows).reindex(columns=columns).rename(columns={mark_column: "mark"})
+    table["fail_risk_pct"] = table.pop("fail_probability") * 100
+    return table
 
 
 def canonical_identity(identity):
@@ -61,46 +58,76 @@ def _filters(identity):
             ("part_id", "==", int(identity["part_id"]))]
 
 
-def registered_courses(identity, registration=None):
-    identity = canonical_identity(identity)
-    if registration is None:
-        if not paths.CLEAN_REGISTRATION_ROSTER_PATH.is_file():
-            return []
-        raw = pd.read_parquet(paths.CLEAN_REGISTRATION_ROSTER_PATH, filters=_filters(identity))
-    else:
+def _actual_registration(identity, registration):
+    columns = [*REGISTRATION_COLUMNS, "actual_mark", "actual_points", "in_gpa"]
+    if registration is not None:
         if not isinstance(registration.get("source"), str) or not registration["source"].strip():
             raise ValueError("Actual registration requires a source.")
         if canonical_identity(registration) != identity:
             raise ValueError("Actual registration identity does not match the request.")
-        raw = pd.DataFrame(registration.get("courses", []))
-    if raw.empty:
-        return []
-    # Reuse the existing observed-plan path: IDs/credits, catalog, strictly prior attempts.
-    supplied = raw[["course_id", "course_credits"]].copy()
-    catalog = load_catalog()
+        rows = pd.DataFrame(registration.get("courses", [])).reindex(columns=REGISTRATION_COLUMNS)
+        return rows.assign(actual_mark=float("nan"), actual_points=float("nan"), in_gpa="Y")
+
+    if not paths.STUDENT_COURSE_PATH.is_file():
+        return pd.DataFrame(columns=columns)
+    raw = pd.read_parquet(paths.STUDENT_COURSE_PATH,
+        columns=["student_id", "degree_id", "course_id", "course_name_sl", "course_credits",
+                 "register_status", "finish_status", "final_mark", "points", "in_gpa"],
+        filters=[("part_id", "==", identity["part_id"])])
+    selected = (clean_id(raw["student_id"]).eq(identity["student_id"])
+                & clean_id(raw["degree_id"]).eq(identity["degree_id"])
+                & raw["register_status"].str.strip().str.upper().isin(REGISTER_STATUSES))
+    rows = raw.loc[selected].rename(columns={"course_name_sl": "course_name"})
+    finalized = rows["finish_status"].str.strip().str.upper().isin(FINISH_STATUS_MAP)
+    for source, target, upper_bound in (("final_mark", "actual_mark", 100), ("points", "actual_points", 4)):
+        values = pd.to_numeric(rows[source], errors="coerce")
+        rows[target] = values.where(finalized & values.between(0, upper_bound))
+    rows["in_gpa"] = rows["in_gpa"].str.strip().str.upper()
+    return rows[columns]
+
+
+def actual_plan(identity, registration=None):
+    identity = canonical_identity(identity)
+    rows = _actual_registration(identity, registration)
+    if rows.empty:
+        return rows, None
+    rows["course_id"] = rows["course_id"].map(lambda value: _payload_id(value, "course_id"))
+    rows["course_credits"] = rows["course_credits"].map(
+        lambda value: float(_payload_number(value, "course_credits", nonnegative=True)))
+
+    gpa = None
+    if paths.CLEAN_STUDENT_STATUS_PATH.is_file():
+        status = pd.read_parquet(paths.CLEAN_STUDENT_STATUS_PATH, columns=["gpa_points"], filters=_filters(identity))
+        if len(status) == 1 and status["gpa_points"].between(0, 4).fillna(False).iloc[0]:
+            gpa = float(status["gpa_points"].iloc[0])
+    return rows, gpa
+
+
+def apply_actual_results(identity, rows, gpa, actual):
+    if actual is not None:
+        supplied, official = join_actual_outcomes(identity, rows[REGISTRATION_COLUMNS], actual)
+        rows = rows.copy()
+        for column in ("actual_mark", "actual_points"):
+            rows[column] = supplied[column].to_numpy()
+        if official["semester_gpa"] is not None:
+            gpa = official["semester_gpa"]
+    if gpa is None and rows["in_gpa"].isin(["Y", "N"]).all():
+        eligible = rows.loc[rows["in_gpa"].eq("Y") & rows["course_credits"].gt(0)]
+        if not eligible.empty and eligible["actual_points"].notna().all():
+            gpa = float((eligible["course_credits"] * eligible["actual_points"]).sum()
+                        / eligible["course_credits"].sum())
+    return rows, gpa
+
+
+def registered_courses(identity, rows, catalog):
+    identity = canonical_identity(identity)
+    supplied = rows[REGISTRATION_COLUMNS]
     history = pd.read_parquet(paths.CLEAN_STUDENT_COURSE_PATH,
         columns=["student_id", "course_id", "part_id", "attempt_number"],
-        filters=[("student_id", "==", str(identity["student_id"])),
-                 ("part_id", "<", int(identity["part_id"]))])
+        filters=[("student_id", "==", identity["student_id"]),
+                 ("degree_id", "==", identity["degree_id"]),
+                 ("part_id", "<", identity["part_id"])])
     normalized, _ = normalize_registered_courses(supplied, catalog, history, **identity)
     if len(normalized) != len(supplied):
         raise ValueError("Actual registration contains ambiguous or missing courses.")
     return normalized.to_dict("records")
-
-
-def local_actual_outcomes(identity):
-    identity = canonical_identity(identity)
-    if not paths.PLAN_GPA_COURSE_PREDICTIONS_PATH.is_file():
-        return None
-    frame = pd.read_parquet(paths.PLAN_GPA_COURSE_PREDICTIONS_PATH, filters=_filters(identity),
-        columns=["course_id", "course_credits", "actual_mark", "actual_points"])
-    if frame.empty:
-        return None
-    result = {**identity, "source": "Stable rebuilt finalized outcome tables",
-              "finalized": True, "courses": frame.to_dict("records")}
-    status = pd.read_parquet(paths.CLEAN_STUDENT_STATUS_PATH, filters=_filters(identity))
-    if len(status) == 1:
-        for source, target in (("gpa_points", "semester_gpa"), ("end_agpa_points", "cumulative_gpa")):
-            if source in status and pd.notna(status[source].iloc[0]):
-                result[target] = float(status[source].iloc[0])
-    return result

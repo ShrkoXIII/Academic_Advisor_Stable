@@ -34,9 +34,11 @@ class SourcedValue(Envelope):
 class RegistrationPolicy(Envelope):
     source: StrictStr
     part_id: StrictInt | StrictStr
-    requirement_group_modes: dict[StrictStr, Literal["strict_remaining", "unbounded", "approved_overflow"]]
+    requirement_group_modes: dict[StrictStr, Literal["strict_remaining", "unbounded", "approved_overflow"]] = Field(
+        default_factory=dict,
+    )
     group_overflow_credits: dict[StrictStr, Decimal] = Field(default_factory=dict)
-    allow_register_all_optional_confirmed: StrictBool = False
+    allow_register_all_optional_confirmed: StrictBool = False  # Accepted for existing callers.
     approved_exception_course_ids: list[StrictStr] = Field(default_factory=list)
     allowed_failed_repeat_credits: Decimal
     allowed_withdrawn_repeat_credits: Decimal | None = None

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 from urllib.request import urlopen
+from unittest.mock import patch
 import venv
 
 from tools.prepare_release import ROOT, extract_archive, verify_archive
@@ -92,21 +93,38 @@ def probe(api_url, streamlit_url):
             assert 0 <= course["predicted_mark"] <= 100
             assert 0 <= course["expected_points"] <= 4
     print("Real HTTP JSON contract returned three plans with marks, points and GPAs", flush=True)
-    app = AppTest.from_file(str(ROOT / "tools/academic_advisor_streamlit/streamlit_app.py"), default_timeout=60).run()
-    assert not app.exception
-    app.text_area[0].set_value(json.dumps(request))
-    app.button(key="run_evaluation").click().run()
+    identity = {key: registration[key] for key in ("student_id", "degree_id", "part_id")}
+    courses = request["courses_api_response"]
+    courses["data"]["registserRule"]["MAX_CREDITS"] = str(request["target_credits"])
+    with tempfile.TemporaryDirectory(prefix="release-registration-") as directory:
+        fixture = Path(directory) / "student_courses.parquet"
+        context = request["integration_context"]
+        context_file = Path(directory) / "context.json"
+        context_file.write_text(json.dumps({
+            "identity": identity,
+            "student": {key: context[key] for key in ("student_values", "total_reg_credits_source")},
+            "courses": {"registration_policy": context["registration_policy"]},
+        }), encoding="utf-8")
+        pd.DataFrame([
+            {**identity, **course, "course_name_sl": "Synthetic registered course",
+             "register_status": "R", "finish_status": "I", "final_mark": None, "points": None, "in_gpa": "Y"}
+            for course in registration["courses"]
+        ]).to_parquet(fixture, index=False)
+        with (patch.object(paths, "STUDENT_COURSE_PATH", fixture),
+              patch.dict(os.environ, {"ADVISOR_UI_INTEGRATION_CONTEXT_FILE": str(context_file)})):
+            app = AppTest.from_file(
+                str(ROOT / "tools/academic_advisor_streamlit/streamlit_app.py"), default_timeout=60,
+            ).run()
+            assert not app.exception
+            app.number_input(key="saved_target_part").set_value(request["part_id"])
+            app.number_input(key="saved_history_part").set_value(request["history_as_of_part"])
+            for key, response in (("saved_student", request["student_api_response"]), ("saved_courses", courses)):
+                app.file_uploader(key=key).set_value((f"{key}.json", json.dumps(response).encode(), "application/json"))
+            app.button(key="run_evaluation").click().run()
     assert not app.exception
     evaluation = app.session_state["evaluation"]
     assert evaluation["request"]["top_k"] == 1
     assert [plan["rank"] for plan in evaluation["result"]["recommendations"]] == [1]
-    # AppTest does not provide file-upload injection. Supply the parsed, explicitly fictional
-    # registration through session state; scoring and rendering remain the real application.
-    state = dict(app.session_state["evaluation"])
-    state["registration"] = registration
-    app.session_state["evaluation"] = state
-    app.run()
-    assert not app.exception
     assert [header.value for header in app.subheader] == ["الخطة الفعلية", "أفضل خطة مقترحة"]
     assert len(app.dataframe) == 2 and len(app.metric) == 6
     actual, recommended = (table.value for table in app.dataframe)

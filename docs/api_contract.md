@@ -38,23 +38,25 @@ The student adapter reads the diploma GPA and type from `data.studentAcademicInf
 | Model feature | Source in `data.studentDegreeInfo` |
 | --- | --- |
 | `prior_total_reg_courses` | `TOTAL_REG_COURSES` |
-| `prior_total_reg_credits` | `TOTAL_REG_CREDITS` |
+| `prior_total_reg_credits` | `START_TOTAL__REG_CREDITS` when present, otherwise `TOTAL_REG_CREDITS` |
 | `prior_total_fail_courses` | `TOTAL_FAIL_COURSES` |
 | `prior_total_fail_credits` | `TOTAL_FAIL_CREDITS` |
-| `prior_registered_semesters` | `REG_TOTAL_SEMESTERS` |
+| `prior_registered_semesters` | `REG_TOTAL_SEMESTERS`, with the opening count recovered when the semester history and credit balances corroborate a closing count |
 
-Present degree fields take precedence over legacy supplements for the model counters. The failure credit ratio divides the two mapped credit counters and is unavailable for a missing input or zero denominator. The current university response supplies `TOTAL_REG_CREDITS` as the beginning-of-semester GPA credit count. By default, the projection adds the recommended plan's credits to this count. Explicit sourced GPA-credit overrides and registered-credit timing evidence remain supported, including corrections to a documented end-of-semester total.
+Present degree fields take precedence over legacy supplements for the model counters. The failure credit ratio divides the two mapped credit counters and is unavailable for a missing input or zero denominator. By default, the GPA projection adds recommended credits to the explicit opening registered-credit balance, using `TOTAL_REG_CREDITS` for responses that omit the opening field. Explicit sourced GPA-credit overrides and timing evidence remain supported. The closing semester-count correction requires the supplied history to start at the declared degree-opening semester, a positive target credit increment that reconciles opening and closing balances, and a reported count equal to verified prior enrollments plus one.
 
 ## Course response fields and elective limits
 
-`ATTEMPTS_COUNT` counts attempts before the target semester. The candidate's `attempt_number` is this count plus one. `LAST_FINISH_STATUS` and `LAST_FINAL_MARK` describe the prior attempt. An omitted mark, JSON null, blank text, or the string `"null"` is treated as an absent `LAST_FINAL_MARK`. A supplied mark must be finite and nonnegative, and zero counts as a recorded mark. The official status controls repeat classification. `FINAL_MARK` and `FINISH_STATUS` describe the target semester and are excluded from prior-attempt classification. The latest registration semester may equal the target. A `previous_course_statuses` supplement can provide a sourced pre-target status when the official prior status is missing.
+`IS_REQUESTABLE` and `ALLOW_REGISTER` must both be `Y` to consider a course. `STATUS_REASON_CODE` has no effect on validation or duplicate comparison. An explicit JSON `null` in `REQUIREMENT_PASSED_CREDITS` means zero completed credits. An omitted field or a nonnumeric value still fails validation.
+
+`ATTEMPTS_COUNT` counts attempts before the target semester. The candidate's `attempt_number` is this count plus one. `LAST_FINISH_STATUS` and `LAST_FINAL_MARK` describe the prior attempt. The official status controls repeat classification. In responses that include `LAST_PART_ID`, a recorded prior outcome needs a result semester strictly before the target. A blank `LAST_PART_ID` is accepted for a course without a prior outcome. Responses without the field retain the legacy prior-outcome contract. `LAST_REGISTER_SEMESTER_ID`, `FINAL_MARK`, and `FINISH_STATUS` are ignored when resolving and comparing prior outcomes. A blank or null `LAST_FINAL_MARK` represents an absent mark. A supplied mark must be finite and nonnegative, and zero counts as a recorded mark. A `previous_course_statuses` supplement can provide a sourced pre-target status when the official prior status is absent.
 
 `allowRegisterAllOptional` accepts `Y` or `N` and applies to university (`2`), faculty (`4`), and degree (`6`) electives. The limit is calculated separately for each `REQUIREMENT_ID` in the student's degree.
 
 - With `N`, the limit is `max(0, CREDITS_COUNT - REQUIREMENT_PASSED_CREDITS)`.
 - With `Y` and a positive remaining balance, a plan may go over that balance if one selected course can complete the group. Removing that course must leave the selected credits below the remaining balance. For 8 remaining credits and 3-credit courses, the plan may use 9 credits from the group. Once the group is complete, its limit is zero.
 
-The provider still supplies `registration_policy` for the load profile, repeat limits, and policies for other requirement groups. The elective flag governs the three elective types. The older `allow_register_all_optional_confirmed` field is accepted for compatibility.
+The confirmed university contract counts attempts before the target, so FastAPI accepts the `ATTEMPTS_COUNT` scope for native repeat records with an official `LAST_FINISH_STATUS` and verified `LAST_PART_ID`. The adapter adds one to obtain `attempt_number`. Repeat records without that evidence can use an explicit `registration_policy.attempts_scope_confirmed`. Failed and withdrawn repeat credits count toward the general semester load. The legacy repeat-limit inputs remain accepted for compatibility. Without a policy, the effective study and graduation intervals must match and each non-elective group's eligible credits must fit within its recorded remainder even at the highest possible load. The elective flag still governs the three elective types. The older `allow_register_all_optional_confirmed` and `approved_exception_course_ids` fields are accepted for compatibility.
 
 ## Python imports
 

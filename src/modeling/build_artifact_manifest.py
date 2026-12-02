@@ -7,6 +7,7 @@ import ast
 import argparse
 from copy import deepcopy
 from datetime import date
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -19,13 +20,24 @@ from src.recommendation.ranking_policy import (
     balance_policy_contract, validate_ranking_policy,
 )
 from src.recommendation.two_stage_artifacts import (
-    PREDICTION_CONTRACT, UNAPPROVED_RANKING,
+    DEMO_GAP_DEFINITION, PREDICTION_CONTRACT, UNAPPROVED_RANKING,
     artifact_relative_paths, load_manifest_assets, project_file, read_artifact_json,
     stage_feature_contract, validate_stage_metadata, verify_artifact_hash,
 )
 
 
-def verify_training_sources(root, metadata):
+def _verify_training_input(root, name, expected, archived_feature_contract):
+    current = project_file(root, name)
+    if name != "src/features/feature_contract.py" or archived_feature_contract is None:
+        verify_artifact_hash(current, expected)
+        return
+    if sha256(archived_feature_contract).hexdigest() != expected:
+        raise ValueError("Archived feature contract differs from the signed training source.")
+    if ast.dump(ast.parse(archived_feature_contract)) != ast.dump(ast.parse(current.read_bytes())):
+        raise ValueError("Archived feature schema is not executable-equivalent to the current schema.")
+
+
+def verify_training_sources(root, metadata, *, archived_feature_contract=None):
     """Verify recorded fitting inputs before archiving their original signature."""
     relative = lambda path: path.relative_to(paths.PROJECT_ROOT).as_posix()
     required = {
@@ -42,7 +54,7 @@ def verify_training_sources(root, metadata):
     if set(metadata["input_sha256"]) != required:
         raise ValueError("Original course-only training signature is incomplete or unexpected.")
     for name, expected in metadata["input_sha256"].items():
-        verify_artifact_hash(project_file(root, name), expected)
+        _verify_training_input(root, name, expected, archived_feature_contract)
     config_path = project_file(root, "src/modeling/training_config.py")
     definitions = {
         target.id: node.value.value
@@ -70,13 +82,13 @@ def verify_training_sources(root, metadata):
     }
 
 
-def build_promotion_manifest(project_root):
+def build_promotion_manifest(project_root, *, archived_feature_contract=None):
     """Audit sources and pin both stages, preserving full original metadata."""
     root = Path(project_root).resolve()
     source_dir = project_file(root, paths.COURSE_ONLY_MODEL_DIR.relative_to(paths.PROJECT_ROOT).as_posix())
     source_metadata_path = source_dir / "model_metadata.json"
     source = read_artifact_json(source_metadata_path)
-    source_evidence = verify_training_sources(root, source)
+    source_evidence = verify_training_sources(root, source, archived_feature_contract=archived_feature_contract)
     for name in ("grade_regressor.txt", "fail_risk_classifier.txt", "category_levels.json"):
         verify_artifact_hash(source_dir / name, source["artifact_sha256"][name])
     official_relative = paths.MODEL_METADATA_PATH.relative_to(paths.PROJECT_ROOT).as_posix()
@@ -132,17 +144,25 @@ def build_promotion_manifest(project_root):
 
 
 def promote_shortlist_artifacts(*, project_root=paths.PROJECT_ROOT,
-                                approval_reference=None, approval_date=None):
+                                approval_reference=None, approval_date=None,
+                                local_demo=False, archived_feature_contract=None):
     """Validate in staging, then publish a new directory without overwriting.
 
 Failure before publication leaves no partial deployment. The source metadata,
 experimental model bytes, official assets, datasets and history are read-only.
 """
     root = Path(project_root).resolve()
-    destination = project_file(root, paths.SHORTLIST_MODEL_DIR.relative_to(paths.PROJECT_ROOT).as_posix())
+    if local_demo and approval_reference is not None:
+        raise ValueError("A demo publication uses evaluation-only ranking.")
+    if archived_feature_contract is not None and not local_demo:
+        raise ValueError("Archived schema evidence is accepted for the local demo only.")
+    bundle_dir = paths.DEMO_MODEL_DIR if local_demo else paths.SHORTLIST_MODEL_DIR
+    destination = project_file(root, bundle_dir.relative_to(paths.PROJECT_ROOT).as_posix())
     if destination.exists():
         raise FileExistsError(f"Shortlist promotion already exists; refuse overwrite: {destination}")
-    manifest = build_promotion_manifest(root)
+    manifest = build_promotion_manifest(root, archived_feature_contract=archived_feature_contract)
+    if local_demo:
+        manifest["student_gap_definition"] = DEMO_GAP_DEFINITION
     if approval_reference is not None:
         if not isinstance(approval_reference, str) or not approval_reference.strip():
             raise ValueError("Preserved-policy approval requires an explicit user reference.")
@@ -188,7 +208,7 @@ experimental model bytes, official assets, datasets and history are read-only.
         # Reload serialized evidence and validate all four binary headers before publish.
         load_manifest_assets(read_artifact_json(manifest_path), project_root=root, shortlist_directory=bundle)
         for name, expected in manifest["stages"]["stage1"]["provenance"]["input_sha256_at_promotion"].items():
-            verify_artifact_hash(project_file(root, name), expected)
+            _verify_training_input(root, name, expected, archived_feature_contract)
         verify_artifact_hash(source_dir / "model_metadata.json",
                              manifest["stages"]["stage1"]["provenance"]["metadata_sha256"])
         for role, name in (("grade", "grade_regressor.txt"), ("fail", "fail_risk_classifier.txt")):
@@ -204,8 +224,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approval-reference")
     parser.add_argument("--approval-date")
+    parser.add_argument("--local-demo", action="store_true",
+                        help="Build the local demo bundle for the archived student gap definition.")
+    parser.add_argument("--archived-feature-contract", type=Path)
     args = parser.parse_args()
     published = promote_shortlist_artifacts(approval_reference=args.approval_reference,
-                                           approval_date=args.approval_date)
-    print(f"Published byte-identical shortlist assets: {paths.SHORTLIST_MODEL_DIR}")
+                                           approval_date=args.approval_date, local_demo=args.local_demo,
+                                           archived_feature_contract=(args.archived_feature_contract.read_bytes()
+                                                                      if args.archived_feature_contract else None))
+    print(f"Published byte-identical shortlist assets: {paths.DEMO_MODEL_DIR if args.local_demo else paths.SHORTLIST_MODEL_DIR}")
     print(f"Features: {published['stages']['stage1']['feature_contract']['feature_count']}; ranking: {published['ranking_approval']}")

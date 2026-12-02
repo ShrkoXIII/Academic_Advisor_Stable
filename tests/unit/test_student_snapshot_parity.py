@@ -22,6 +22,20 @@ def ready_student(snapshot):
     return normalize_student_payload(snapshot, **identity)
 
 
+@pytest.mark.parametrize("target_courses", ["0", "6"])
+def test_archived_model_gap_uses_the_last_prior_enrolled_semester(target_courses):
+    request = sample_request()
+    data = request["student_api_response"]["data"]
+    data["studentSummaryInfo"][0].update(PART_ID="20241", SEMESTER_REG_COURSES="2")
+    data["studentSummaryInfo"][1].update(PART_ID="20242", SEMESTER_REG_COURSES="0")
+    data["studentDegreeInfo"]["SEMESTER_REG_COURSES"] = target_courses
+
+    result = adapt_student(request, settings=ApiSettings(), gap_at_target=True)
+    assert not result.errors
+    assert result.normalized["observed_gap_semesters"] == 1
+    assert student_snapshot(request)[1]["observed_gap_semesters"] == 0
+
+
 @pytest.mark.parametrize(("keep_earliest", "trend"), [(True, 0.5), (False, None)])
 def test_snapshot_trend_and_readiness_preserve_boundary_missing_values(keep_earliest, trend):
     request = sample_request()
@@ -204,3 +218,85 @@ def test_prior_fail_credit_ratio_keeps_unavailable_totals_unknown(registered, ha
     else:
         assert ready["prior_fail_credit_ratio"] == ratio
         assert diagnostic.summary["field_readiness"]["prior_fail_credit_ratio"] == "ready"
+
+
+@pytest.fixture
+def request_with_opening_credits():
+    request = sample_request()
+    info = request["student_api_response"]["data"]["studentDegreeInfo"]
+    info.update(START_TOTAL__REG_CREDITS="57", TOTAL_REG_CREDITS="75", SEMESTER_REG_CREDITS="18",
+                START_SEMESTER_ID="20242", REG_TOTAL_SEMESTERS="3")
+    request["integration_context"].pop("total_reg_credits_source")
+    return request
+
+
+def test_explicit_opening_credits_exclude_the_target_enrollment(request_with_opening_credits):
+    diagnostic, snapshot = student_snapshot(request_with_opening_credits)
+    ready = ready_student(snapshot)
+
+    assert snapshot["prior_total_reg_credits"] == ready["prior_total_reg_credits"] == 57
+    assert snapshot["current_gpa_credits"] == ready["current_gpa_credits"] == 57
+    assert snapshot["prior_fail_credit_ratio"] == ready["prior_fail_credit_ratio"] == pytest.approx(3 / 57)
+    assert snapshot["prior_registered_semesters"] == ready["prior_registered_semesters"] == 2
+    assert (snapshot["gpa_prev_1"], snapshot["gpa_prev_2"]) == pytest.approx((3.1, 2.6))
+    assert diagnostic.summary["gpa_credit_provenance"] == {
+        "denominator": "studentDegreeInfo.START_TOTAL__REG_CREDITS",
+        "prior_total_reg_credits": "studentDegreeInfo.START_TOTAL__REG_CREDITS",
+    }
+
+
+@pytest.mark.parametrize("updates", [
+    {"START_SEMESTER_ID": "20241"},
+    {"START_SEMESTER_ID": None},
+    {"SEMESTER_REG_CREDITS": "17"},
+    {"SEMESTER_REG_CREDITS": "0", "TOTAL_REG_CREDITS": "57"},
+    {"REG_TOTAL_SEMESTERS": "4"},
+], ids=["partial-history", "unknown-start", "credits-do-not-reconcile", "no-target-enrollment", "counter-mismatch"])
+def test_opening_credits_preserve_the_reported_counter_when_timing_is_unproven(
+    request_with_opening_credits, updates,
+):
+    info = request_with_opening_credits["student_api_response"]["data"]["studentDegreeInfo"]
+    info.update(updates)
+
+    _, snapshot = student_snapshot(request_with_opening_credits)
+
+    assert snapshot["prior_total_reg_credits"] == snapshot["current_gpa_credits"] == 57
+    assert snapshot["prior_registered_semesters"] == int(info["REG_TOTAL_SEMESTERS"])
+
+
+def test_attested_gpa_credit_derivation_takes_precedence_over_opening_registration_credits(
+    request_with_opening_credits,
+):
+    evidence = sample_request()["integration_context"]["total_reg_credits_source"]
+    evidence.update(as_of_part=20251, timing="end_of_semester", semester_complete=True,
+                    additive_credit_accounting=True, semester_gpa_counted_credits="16")
+    request_with_opening_credits["integration_context"]["total_reg_credits_source"] = evidence
+
+    result, snapshot = student_snapshot(request_with_opening_credits)
+
+    assert snapshot["current_gpa_credits"] == 59
+    assert snapshot["prior_total_reg_credits"] == 57
+    assert result.summary["gpa_credit_provenance"]["denominator"] == "php_attested_total_reg_credits_derived"
+
+
+def test_sourced_gpa_override_is_independent_of_opening_registration_credits(request_with_opening_credits):
+    request_with_opening_credits["integration_context"]["student_values"]["current_gpa_credits"] = {
+        "value": "56", "source": "synthetic GPA ledger", "as_of_part": 20243,
+    }
+
+    result, snapshot = student_snapshot(request_with_opening_credits)
+
+    assert snapshot["current_gpa_credits"] == 56
+    assert snapshot["prior_total_reg_credits"] == 57
+    assert result.summary["gpa_credit_provenance"]["denominator"] == "sourced_override"
+
+
+def test_beginning_total_attestation_conflicts_with_a_distinct_explicit_opening_total(request_with_opening_credits):
+    context = request_with_opening_credits["integration_context"]
+    context["total_reg_credits_source"] = sample_request()["integration_context"]["total_reg_credits_source"]
+
+    result = adapt_student(request_with_opening_credits, settings=ApiSettings())
+
+    assert [(error["code"], error["field"]) for error in result.errors] == [
+        ("CONFLICTING_STUDENT_SOURCE", "current_gpa_credits"),
+    ]

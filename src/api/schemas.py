@@ -39,8 +39,9 @@ class RegistrationPolicy(Envelope):
     )
     group_overflow_credits: dict[StrictStr, Decimal] = Field(default_factory=dict)
     allow_register_all_optional_confirmed: StrictBool = False  # Accepted for existing callers.
-    approved_exception_course_ids: list[StrictStr] = Field(default_factory=list)
-    allowed_failed_repeat_credits: Decimal
+    approved_exception_course_ids: list[StrictStr] = Field(default_factory=list)  # Legacy input only.
+    # Legacy fields are accepted for existing callers. University plans use the general load limit.
+    allowed_failed_repeat_credits: Decimal | None = None
     allowed_withdrawn_repeat_credits: Decimal | None = None
     attempts_scope_confirmed: StrictBool = False
     load_profile: Literal["study", "graduation"]

@@ -22,6 +22,7 @@ PRIOR_TOTAL_FIELDS = {
     "prior_total_fail_credits": "TOTAL_FAIL_CREDITS",
     "prior_registered_semesters": "REG_TOTAL_SEMESTERS",
 }
+OPENING_REGISTERED_CREDITS = "START_TOTAL__REG_CREDITS"
 SOURCED_FIELDS = {"current_gpa_credits", *PRIOR_TOTAL_FIELDS}
 COUNTS = {"start_total_in_courses", "prior_total_reg_courses", "prior_total_fail_courses", "prior_registered_semesters"}
 
@@ -113,7 +114,8 @@ def _official_gpa_credits(info, evidence, expected, *, use_degree_default=False)
     if evidence is None:
         if not use_degree_default:
             return None, None
-        if info.get("TOTAL_REG_CREDITS") is None:
+        source = OPENING_REGISTERED_CREDITS if info.get(OPENING_REGISTERED_CREDITS) is not None else "TOTAL_REG_CREDITS"
+        if info.get(source) is None:
             raise ApiError(
                 "GPA_DENOMINATOR_TEMPORALLY_AMBIGUOUS",
                 "Supply student_api_response.data.studentDegreeInfo.TOTAL_REG_CREDITS or a sourced "
@@ -121,7 +123,7 @@ def _official_gpa_credits(info, evidence, expected, *, use_degree_default=False)
                 "immediately preceding academic semester.",
                 field=field,
             )
-        return student_field_value(info, field, "TOTAL_REG_CREDITS"), "studentDegreeInfo.TOTAL_REG_CREDITS"
+        return student_field_value(info, field, source), f"studentDegreeInfo.{source}"
     if (not isinstance(evidence, Mapping)
             or not isinstance(evidence.get("source"), str) or not evidence["source"].strip()
             or not isinstance(evidence.get("rules_reference"), str) or not evidence["rules_reference"].strip()):
@@ -134,6 +136,9 @@ def _official_gpa_credits(info, evidence, expected, *, use_degree_default=False)
     if timing == "beginning_of_semester":
         if cutoff != previous_academic_part(expected["part_id"]):
             raise ApiError("GPA_DENOMINATOR_TEMPORALLY_AMBIGUOUS", "Beginning-of-semester registered credits must be attested through the immediately preceding academic semester.", field=field)
+        if (info.get(OPENING_REGISTERED_CREDITS) is not None
+                and total != number(info[OPENING_REGISTERED_CREDITS], OPENING_REGISTERED_CREDITS)):
+            raise ApiError("CONFLICTING_STUDENT_SOURCE", "Attested opening credits disagree with the explicit opening balance.", field=field)
         return total, "php_attested_total_reg_credits_beginning"
     if timing != "end_of_semester":
         raise ApiError("GPA_DENOMINATOR_TEMPORALLY_AMBIGUOUS", "Official registered-credit timing must be beginning_of_semester or end_of_semester.", field=field)
@@ -191,6 +196,21 @@ def validate_history_target(info, expected, records):
     if any(row["student_status_id"] == status for row in records):
         raise ApiError("DUPLICATE_HISTORY", "Target and historical status keys conflict.")
     return count, status
+
+
+def prior_semesters_from_closing_counter(info, records, reported):
+    """Use prior enrollments when both credits and semester counts corroborate a closing snapshot."""
+    fields = (OPENING_REGISTERED_CREDITS, "TOTAL_REG_CREDITS", "SEMESTER_REG_CREDITS", "START_SEMESTER_ID")
+    if not records or reported is None or any(info.get(key) is None for key in fields):
+        return None
+    start = part(info["START_SEMESTER_ID"], "START_SEMESTER_ID")
+    if min(row["part_id"] for row in records) != start:
+        return None
+    opening, closing, semester_credits = (number(info[key], key) for key in fields[:3])
+    if semester_credits <= 0 or sum_credit_values((opening, semester_credits)) != closing:
+        return None
+    prior = sum(row["semester_reg_courses"] > 0 for row in records)
+    return prior if reported == prior + 1 else None
 
 
 def validate_student_counter(snapshot, key, value):

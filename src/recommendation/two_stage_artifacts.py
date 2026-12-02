@@ -22,6 +22,7 @@ PREDICTION_CONTRACT = {
     "grade": {"clip": [0, 100], "expected_points_method": "predicted_mark_to_grade_scale"},
     "fail": {"clip": [0, 1]}, "reject_non_finite": True, "reject_wrong_shape": True,
 }
+DEMO_GAP_DEFINITION = "regular_semesters_since_last_enrollment"
 
 
 @dataclass(frozen=True)

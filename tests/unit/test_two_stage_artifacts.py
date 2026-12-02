@@ -188,6 +188,31 @@ def test_stage_contracts_derive_31_and_43_from_the_official_order():
                       "categorical_features": CATEGORICAL_FEATURES, "feature_count": 43}
 
 
+def test_demo_publication_checks_archived_schema_and_uses_separate_manifest(artifact_root):
+    builder = importlib.import_module("src.modeling.build_artifact_manifest")
+    artifacts = importlib.import_module("src.recommendation.two_stage_artifacts")
+    path = artifact_root / "src/features/feature_contract.py"
+    signed = path.read_bytes()
+    path.write_bytes(signed + b"\nSETTING = 1\n")
+    with pytest.raises(ValueError, match="not executable-equivalent"):
+        builder.promote_shortlist_artifacts(project_root=artifact_root, local_demo=True,
+                                           archived_feature_contract=signed)
+    path.write_bytes(signed + b"\n# A documentation-only change.\n")
+    with pytest.raises(ValueError, match="SHA-256"):
+        promote(artifact_root)
+    with pytest.raises(ValueError, match="differs from the signed"):
+        builder.promote_shortlist_artifacts(project_root=artifact_root, local_demo=True,
+                                           archived_feature_contract=b"unverified")
+    manifest = builder.promote_shortlist_artifacts(project_root=artifact_root, local_demo=True,
+                                                   archived_feature_contract=signed)
+    bundle = artifact_root / "models/demo"
+    assert manifest == read_json(bundle / "manifest.json")
+    assert manifest["student_gap_definition"] == artifacts.DEMO_GAP_DEFINITION
+    assert manifest["ranking_approval"] == artifacts.UNAPPROVED_RANKING
+    assert not (artifact_root / PROMOTED_DIR).exists()
+    assert artifacts.load_manifest_assets(manifest, project_root=artifact_root, shortlist_directory=bundle)
+
+
 def test_promotion_copies_exact_bytes_and_archives_original_provenance(artifact_root):
     root = artifact_root
     before = {path.relative_to(root).as_posix(): digest(path) for path in root.rglob("*") if path.is_file()}

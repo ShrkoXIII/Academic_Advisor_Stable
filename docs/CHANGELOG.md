@@ -283,3 +283,77 @@
 - `courses.py` interprets blank and text-null `LAST_FINAL_MARK` values as absent for first attempts and duplicate checks.
 - Preserve numeric zero and report the row index for malformed marks. Documented the provider contract in `api_contract.md`.
 - Added `test_api_stable.py` coverage for blank marks, invalid values and prior-status requirements. Passed 18 focused and 112 related tests.
+
+## 2026-11-29 — Validate university credit limits and opening counters
+
+- The course adapter, course validator and service accept self-sufficient university limits and report missing evidence when it can change a plan.
+- The student adapter and validator prefer explicit opening credits and recover prior enrolled semesters when the closing total is corroborated.
+- Updated Streamlit, `README.md`, `api_contract.md`, `test_api_stable.py` and `test_student_snapshot_parity.py`.
+- Passed 244 related tests. The attached replies yielded 4,155 feasible plans at 21 credits. Local scoring remains blocked by the serving assets.
+
+## 2026-11-29 — Run the historical demo in the existing Streamlit app
+
+- `demo.py` verifies the trained model files and saved test features before scoring compatible historical requests locally.
+- `streamlit_app.py` adds a sidebar demo switch and uses the same two plan tables for local scoring. Updated `README.md`.
+- Passed 103 related tests and scored the attached 20251 case through the Streamlit UI test with both tables populated. Added coverage in `test_streamlit_stable.py`.
+
+## 2026-11-30 — Use the previous result semester for course validation
+
+- `courses.py` validates prior result timing with `LAST_PART_ID` and ignores `LAST_REGISTER_SEMESTER_ID` in validation and duplicate checks.
+- Updated the Streamlit error and API contract. `test_api_stable.py` covers blank dates, future and target outcomes, and duplicate evidence.
+- Passed 72 integration tests. The updated university reply yields all eight candidates and still needs confirmed repeat-policy evidence.
+
+## 2026-11-30 — Confirm dated university attempt counts
+
+- `courses.py` and the course adapter accept the confirmed count for dated prior outcomes and report missing repeat-credit policy separately.
+- Aligned the service comment and API contract. Added failed and withdrawn repeat cases in `test_api_stable.py`.
+- Passed 74 integration tests. The updated university reply verified all eight candidates and still requires repeat-credit limits.
+
+## 2026-11-30 — Count repeat hours only toward the general load
+
+- Removed the separate university repeat-credit gate in `courses.py` and used the plan target as the core bound in `service.py`.
+- `schemas.py` accepts both legacy limits as optional. Updated `api_contract.md` and tested plans containing both kinds of repeats in `test_api_stable.py`.
+- Passed 190 related tests. The second university reply yielded nine feasible 18-credit plans. Its demo snapshot is absent from the saved holdout.
+
+## 2026-11-30 — Load a verified demo bundle for additional students
+
+- `build_artifact_manifest.py`, `paths.py` and `two_stage_artifacts.py` support a separate, verified `models/demo` bundle for the archived models.
+- The student adapter computes the archived enrollment-gap definition in the demo. `demo.py` and `streamlit_app.py` use the manifest and validate requests without a held-out row lookup.
+- Updated `README.md` and the artifact, snapshot and Streamlit tests for the wider demo path.
+- Passed 170 tests. Ran both supplied cases in one Streamlit session, returning 21 and 18 hours with both plan tables.
+
+## 2026-11-30 — Read the actual plan directly in Streamlit
+
+- Removed the alternative registration and outcome upload section from `streamlit_app.py`. The actual plan uses the local university export.
+- Updated `README.md` and made `verify_release.py` exercise the normal lookup with a synthetic export.
+- Updated `test_streamlit_stable.py` to verify the remaining upload fields. Passed 32 related tests.
+
+## 2026-11-30 — Simplify local recommendation input in Streamlit
+
+- Removed the full-request upload and paste option from `streamlit_app.py`. Local input uses the two university replies and semester fields.
+- Updated `README.md`, the Streamlit integration tests and `verify_release.py` to use the saved-reply form.
+- Passed 42 related tests.
+
+## 2026-11-30 — Explain saved-reply validation failures in Streamlit
+
+- `streamlit_app.py` shows Arabic reasons for missing attempt evidence, missing earned credits, and unconfirmed exceptions, with the original error details available.
+- Updated `test_streamlit_stable.py` to cover a reply with multiple errors and successful retry after switching inputs.
+- Passed 108 related tests. Verified the five real reply pairs in a mixed order and confirmed that earlier results clear on each switch.
+
+## 2026-11-30 — Use course availability flags and treat null earned credits as zero
+
+- `courses.py` and its adapter use the availability flags for eligibility and ignore the reason code in duplicate checks.
+- An explicit null earned-credit balance becomes zero. Updated the API schema, Streamlit diagnostics, documentation, and HTTP and UI tests.
+- Passed 135 tests. The real UI returned 18-credit plans for cases 3 and 5. Case 4 completed with no exact 18-credit plan.
+
+## 2026-11-30 — Show the actual plan’s predicted semester GPA in the demo
+
+- `streamlit_app.py` displays the Stage 2 forecast alongside the recorded semester GPA using the existing observed-plan prediction.
+- `test_streamlit_stable.py` covers both entries, missing predictions, and regular API mode. Updated `README_RECOMMENDATION_AR.md`.
+- Passed 185 tests and verified both actual-plan GPA metrics with a real saved reply pair in Streamlit.
+
+## 2026-11-30 — Display forecasts for registered courses in a separate demo table
+
+- `streamlit_app.py` shows predicted marks, course hours, failure risk, and expected semester GPA for the actual registration in its own table.
+- Updated `test_streamlit_stable.py` and `README_RECOMMENDATION_AR.md` to cover the three-table display and missing predictions.
+- Passed 91 tests and confirmed per-course predictions in Streamlit using a real saved reply pair.

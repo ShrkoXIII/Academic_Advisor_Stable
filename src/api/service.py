@@ -345,25 +345,20 @@ class ApiService:
         effective = intersect_credit_bounds((lower, upper), (rules["effective_min"], rules["effective_max"]))
         if effective is None:
             raise ApiError("CREDIT_RANGE_CONFLICT", "Requested and confirmed credit ranges do not intersect.")
-        policy = courses.normalized["registration_policy"]
-        failed = number(policy.get("allowed_failed_repeat_credits"), "allowed_failed_repeat_credits")
-        withdrawn = number(policy.get("allowed_withdrawn_repeat_credits"), "allowed_withdrawn_repeat_credits", nullable=True)
         type_caps, group_caps = candidate_credit_caps(
             ((row["plan_requirement_type_id"], row["requirement_group_id"], row["course_credits"]) for row in candidates),
             courses.normalized["requirement_group_policies"],
         )
         engine_request = {"student_id": request["student_id"], "degree_id": request["degree_id"], "part_id": target,
                           "target_credits": effective[1],
-                          "allowed_failed_repeat_credits": failed,
-                          "allowed_withdrawn_repeat_credits": withdrawn,
+                          # The core expects this field. The full target adds no separate repeat cap.
+                          "allowed_failed_repeat_credits": effective[1],
                           "requirement_policies": [{"plan_requirement_type_id": key, "max_credits": cap}
                                                    for key, cap in type_caps.items()],
                           "requirement_group_policies": group_caps,
                           "max_new_courses": rules["MAX_NEW_COURSES"]}
         if courses.normalized["completion_overflow_group_ids"]:
             engine_request["completion_overflow_group_ids"] = courses.normalized["completion_overflow_group_ids"]
-        if engine_request["allowed_withdrawn_repeat_credits"] is None:
-            engine_request.pop("allowed_withdrawn_repeat_credits")
         return engine_request
 
     def _run_recommendation(self, student, candidates, engine_request, request, cutoff, mode, history):

@@ -1,7 +1,7 @@
 """Normalize student sources and derive the recommendation features."""
 import pandas as pd
 
-from src.data.academic_calendar import cumulative_missing_regular_semesters
+from src.data.academic_calendar import count_regular_semesters_between, cumulative_missing_regular_semesters
 from src.features.temporal_features import compute_student_gpa_history, add_student_history_features
 from src.recommendation.inputs import (
     BACKEND_SNAPSHOT_COLUMNS, derive_prior_fail_credit_ratio, derive_semester_and_gpa_trend,
@@ -9,33 +9,36 @@ from src.recommendation.inputs import (
 
 from ..validators.common import ApiError, ValidationResult, number
 from ..validators.student import (
-    DIRECT, PRIOR_TOTAL_FIELDS, SOURCED_FIELDS, _official_gpa_credits, diploma_value, extract_student_info,
-    missing_student_supplement, normalize_student_history, student_field_value, student_supplement_value,
+    DIRECT, OPENING_REGISTERED_CREDITS, PRIOR_TOTAL_FIELDS, SOURCED_FIELDS, _official_gpa_credits, diploma_value,
+    extract_student_info, missing_student_supplement, normalize_student_history, prior_semesters_from_closing_counter,
+    student_field_value, student_supplement_value,
     validate_diploma_gpa, validate_grade_version, validate_history_target, validate_mapped_student_value,
     validate_student_counter, validate_student_source_match, validate_student_supplements,
 )
 
 
-def adapt_student(request, *, settings, grade_scale=None):
+def adapt_student(request, *, settings, grade_scale=None, gap_at_target=False):
     """Return the existing diagnostic result, with a snapshot when construction completes."""
     result = ValidationResult(checks={"identity": "unavailable", "grade_scale": "unavailable"})
     try:
         expected, info, academic_info, histories = extract_student_info(request, result)
         result.normalized = build_student_snapshot(
             info, histories, expected, request.get("integration_context") or {},
-            academic_info=academic_info, settings=settings, grade_scale=grade_scale, result=result)
+            academic_info=academic_info, settings=settings, grade_scale=grade_scale, result=result,
+            gap_at_target=gap_at_target)
     except ApiError as error:
         result.add(error)
     return result
 
 
-def build_student_snapshot(info, histories, expected, context, *, settings, grade_scale, result, academic_info=None):
+def build_student_snapshot(info, histories, expected, context, *, settings, grade_scale, result,
+                           academic_info=None, gap_at_target=False):
     """Map sources, add historical features, and retain field-level diagnostics."""
     snapshot = {key: None for key in BACKEND_SNAPSHOT_COLUMNS}
     snapshot.update(expected)
     map_student_fields(snapshot, info, settings, result, academic_info=academic_info)
     add_sourced_student_values(snapshot, info, expected, context, result)
-    add_history_features(histories, info, expected, snapshot, result)
+    add_history_features(histories, info, expected, snapshot, result, gap_at_target=gap_at_target)
     snapshot["prior_fail_credit_ratio"] = derive_prior_fail_credit_ratio(
         snapshot["prior_total_fail_credits"], snapshot["prior_total_reg_credits"],
     )
@@ -89,6 +92,8 @@ def add_sourced_student_values(snapshot, info, expected, context, result):
     for key in SOURCED_FIELDS:
         try:
             direct_source = PRIOR_TOTAL_FIELDS.get(key)
+            if key == "prior_total_reg_credits" and info.get(OPENING_REGISTERED_CREDITS) is not None:
+                direct_source = OPENING_REGISTERED_CREDITS
             if direct_source is not None and info.get(direct_source) is not None:
                 value = float(student_field_value(info, key, direct_source))
                 validate_mapped_student_value(key, value)
@@ -96,7 +101,7 @@ def add_sourced_student_values(snapshot, info, expected, context, result):
                 if key in {"prior_total_reg_courses", "prior_total_reg_credits"}:
                     result.summary["registration_totals_require_timing_contract"] = True
                 if key == "prior_total_reg_credits":
-                    registered_credit_source = "studentDegreeInfo.TOTAL_REG_CREDITS"
+                    registered_credit_source = f"studentDegreeInfo.{direct_source}"
                 continue
             if key not in values:
                 missing_student_supplement(key, official_credits, result)
@@ -115,12 +120,17 @@ def add_sourced_student_values(snapshot, info, expected, context, result):
     }
 
 
-def add_history_features(histories, info, expected, snapshot, result):
+def add_history_features(histories, info, expected, snapshot, result, *, gap_at_target=False):
     """Reuse the feature builders after validating the historical semester rows."""
     records = normalize_student_history(histories, expected, result)
     if records is None:
         return
     target_count, target_status = validate_history_target(info, expected, records)
+    if info.get(PRIOR_TOTAL_FIELDS["prior_registered_semesters"]) is not None:
+        prior_semesters = prior_semesters_from_closing_counter(info, records, snapshot["prior_registered_semesters"])
+        if prior_semesters is not None:
+            snapshot["prior_registered_semesters"] = float(prior_semesters)
+            result.summary["prior_registered_semesters_source"] = "studentSummaryInfo.prior_enrolled_semesters"
     target = {"student_status_id": target_status, **expected, "semester_reg_courses": target_count, "gpa_points": None}
     for key, source in (("total_reg_courses", "prior_total_reg_courses"), ("total_reg_credits", "prior_total_reg_credits"),
                         ("total_fail_courses", "prior_total_fail_courses"), ("total_fail_credits", "prior_total_fail_credits")):
@@ -146,10 +156,17 @@ def add_history_features(histories, info, expected, snapshot, result):
         snapshot[key] = None if pd.isna(last[key]) else float(last[key])
         if snapshot[key] is None:
             result.unavailable_fields.append(key)
-    if records:
-        parts = sorted(row["part_id"] for row in records)
-        snapshot["observed_gap_semesters"] = cumulative_missing_regular_semesters(parts)[-1]
-    else:
+    if gap_at_target:
+        # The archived models measured the gap to an enrolled target. A proposed
+        # plan assumes enrollment, so only strictly prior registrations are used.
+        last_enrolled = max((row["part_id"] for row in records if row["semester_reg_courses"] > 0),
+                            default=None)
+        if last_enrolled is not None:
+            snapshot["observed_gap_semesters"] = count_regular_semesters_between(last_enrolled, expected["part_id"])
+    elif records:
+        snapshot["observed_gap_semesters"] = cumulative_missing_regular_semesters(
+            sorted(row["part_id"] for row in records))[-1]
+    if snapshot["observed_gap_semesters"] is None:
         result.unavailable_fields.append("observed_gap_semesters")
     result.checks["student_history_schema"] = "verified"
     result.summary["historical_semester_count"] = len(records)

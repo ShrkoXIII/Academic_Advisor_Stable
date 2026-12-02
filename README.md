@@ -1,5 +1,7 @@
 # Academic Advisor Stable
 
+[شرح مبسّط للميزات والتدريب وطريقة توليد التوصية](docs/README_RECOMMENDATION_AR.md)
+
 مسار مستقل لإعادة بناء بيانات التوصية الأكاديمية من الخام، وتدريب نماذج LightGBM، وتشغيل `TwoStagePlanRecommender` عبر FastAPI. مصدر مدخلات التوصية الإنتاجية هو Backend/API الجامعة؛ واجهة Streamlit عميل محلي لطلبات API وتقييم الخطة المسجلة الاختياري، وليست منفذ توصية يعتمد جداول مرشحين محلية.
 
 ملفات تنظيف Stable الحالية هي الأساس المعتمد. يحافظ النقل على السياسات والحسابات الحالية، بما فيها `diploma_gpa` و`null` والمحاولات والتقسيم والميزات والأوزان والقيود والترتيب. لا يحتاج التشغيل إلى المشروع القديم أو مخرجاته.
@@ -114,40 +116,19 @@ Stage 1 يستعمل 31 ميزة لتقييم كل مرشح، ثم يرتب ال
 
 ## إدخال الطالب وعرض النتائج
 
-في وضع **JSON محلي ← ردود الجامعة المحفوظة**، حدّد الفصل المستهدف وفصل التاريخ، وارفع ردَّي `Student_degree_info` و`creditlimits` كما حفظتهما، بما في ذلك الملفات بلا امتداد. تقرأ الواجهة سياسة التسجيل من ملف السياق المحلي وترسل الطلب إلى FastAPI، الذي يقرأ نسخة Frozen History المحلية. يكفي اتصال الواجهة بخدمة FastAPI المحلية لهذا المسار.
+في وضع **JSON محلي**، حدّد الفصل المستهدف وفصل التاريخ، وارفع ردَّي `Student_degree_info` و`creditlimits` كما حفظتهما، بما في ذلك الملفات بلا امتداد. يستخدم FastAPI نسخة Frozen History المحلية ويعتمد حدود الردّ مباشرةً عندما تتطابق حدود الدراسة والتخرج الفعلية، ويتوفر توثيق عدّ المحاولات عند الحاجة، وتكفي أرصدة مجموعات المقررات غير الاختيارية لكل الخطط الممكنة. تعتمد أهلية المقرر على `IS_REQUESTABLE` و`ALLOW_REGISTER`. القيمة `null` في `REQUIREMENT_PASSED_CREDITS` تعني صفر ساعات مجتازة للمجموعة. عند الحاجة إلى قواعد إضافية، أرفق سياسة التسجيل الموثّقة في ملف السياق المحلي.
 
-خيار **طلب توصية كامل** يقبل رفع أو لصق طلب `/api/v1/recommendations` بالهوية والفصل و`student_api_response` و`courses_api_response` و`source_contexts` و`integration_context` و`history_as_of_part` والساعات المطلوبة.
+لتشغيل العرض بالنماذج المدرّبة، فعّل **عرض تجريبي محلي** من الشريط الجانبي في واجهة Streamlit نفسها. يحمّل العرض المرحلتين من `models/demo/manifest.json` ويقبل أي طلب يمرّ بفحوص المدخلات والتوقيت وحزمة Frozen History، حتى خارج مجموعة الاختبار المحفوظة. يُحسب انقطاع الطالب حسب تعريف النماذج المؤرشفة، من آخر فصل مسجّل قبل الفصل المستهدف إلى الفصل المستهدف، بافتراض تسجيل الخطة المقترحة. لإعادة إنشاء حزمة العرض المؤرشفة استخدم `python -m src.modeling.build_artifact_manifest --local-demo --archived-feature-contract <path>` مع ملف عقد الميزات المطابق لبصمة التدريب. الحزمة مخصصة للتقييم المحلي، ومسار FastAPI المعتاد يحمّل حزمته المعتمدة من `models/shortlist`.
 
 في وضع الجامعة، اضبط الروابط الثلاثة في `.env.local`. أسماء الاستعلام الافتراضية Student: `studentId,semesterId`، Courses: `studentId,degreeId,semesterId`، History: `part_id`. يمكن ضبط mapping بالمتغيرات `ADVISOR_UI_STUDENT_PARAMS` و`ADVISOR_UI_COURSES_PARAMS` و`ADVISOR_UI_HISTORY_PARAMS`.
 
 تستخدم الواجهة `data.registserRule.MAX_CREDITS` من رد API الساعات كهدف دقيق للخطة. يتحقق FastAPI من توافق الهدف مع سياسة التسجيل المعتمدة. عندما يتوافق الهدف ولا توجد تشكيلة مقررات تحقق العدد المطلوب، يرجع `no_feasible_plan`.
 
-للتجربة على طالب واحد، يمكن تحديد ملف JSON خاص عبر `ADVISOR_UI_INTEGRATION_CONTEXT_FILE`. ضع هوية الطلب في `identity` بالحقول `student_id` و`degree_id` و`part_id`، وسياسة التسجيل في `courses.registration_policy`. يقرأ FastAPI ساعات المعدل من `TOTAL_REG_CREDITS` وحالة المحاولة السابقة من `LAST_FINISH_STATUS` في ردَّي الجامعة. يمكن إرفاق مصادر بديلة موثقة عند الحاجة في `student.student_values.current_gpa_credits` و`courses.previous_course_statuses`. تتحقق الواجهة من تطابق الهوية مع الطلب. احفظ الملف محلياً تحت `data/` المتجاهل في Git.
+للتجربة على طالب واحد، يمكن تحديد ملف JSON خاص عبر `ADVISOR_UI_INTEGRATION_CONTEXT_FILE`. ضع هوية الطلب في `identity` بالحقول `student_id` و`degree_id` و`part_id`، وسياسة التسجيل عند الحاجة في `courses.registration_policy`. يعطي FastAPI الأولوية لرصيد ساعات بداية الفصل `START_TOTAL__REG_CREDITS` إذا أرسله رد الطالب، ويقرأ حالة المحاولة السابقة من `LAST_FINISH_STATUS`. يمكن إرفاق مصادر بديلة موثقة عند الحاجة في `student.student_values.current_gpa_credits` و`courses.previous_course_statuses`. تتحقق الواجهة من تطابق الهوية مع الطلب. احفظ الملف محلياً تحت `data/` المتجاهل في Git.
 
 رد الجامعة المتوقع للتاريخ هو `part_id, rows[], finalization?`. يحتاج صفّ التحديث إلى `degree_id, course_id, faculty_id, plan_requirement_type_id, course_credits, count, fail_count, retake_count, mark_sum`، ويُرفض الحقل القديم `attempt_sum`. صيغة `CoursesStatistsic` غير المكتملة لا تُحوّل تخمينيًا. يجلب وضع الجامعة الرد ويتحقق من عقده. يثبّت طلب التوصية نسخة التاريخ المحلية المتحقّق منها حتى انتهاء التنبؤ. استيراد تحديثات الجامعة ونشرها وتفعيلها يتم عبر إدارة التاريخ.
 
 تعرض الواجهة جدولين للخطة الفعلية وأفضل خطة مقترحة، بالأعمدة نفسها للمقرر والساعات والعلامة واحتمال الرسوب. تعرض لكل خطة مجموع الساعات والمعدل الفصلي وساعات الرسوب المتوقعة. تُقرأ التسجيلات والعلامات النهائية الفعلية من تصدير `v_crg_student_course` حسب الطالب والدرجة والفصل، ويُقرأ المعدل الفصلي من سجل حالة الطالب عند توفره. عند اكتمال النقاط لمقررات المعدل، يمكن حسابه من النقاط مرجّحةً بالساعات. يحسب النموذج خطر الرسوب للخطة المسجلة باستخدام مدخلات بداية الفصل. تظهر القيم غير المتوفرة فارغة.
-
-يمكن إدخال تسجيل فعلي مستقل عند عدم وجود سجل محلي:
-
-```json
-{"student_id":"synthetic-student","degree_id":"synthetic-degree","part_id":20251,
- "source":"approved-registration-source",
- "courses":[{"course_id":"synthetic-course","course_credits":3}]}
-```
-
-تحتاج IDs إلى كتالوج مطابق، وهذه أمثلة اصطناعية. تُستخدم لقطة Student API المتحقق منها نفسها لتنبؤ الخطة الفعلية؛ لا تعاد مقارنة توقعات بمدخلات طلاب مختلفة.
-
-تُستخدم النتائج النهائية في عرض الجدول الفعلي. يمكن إرفاق نتائج خارجية موثقة بهذا الشكل:
-
-```json
-{"student_id":"synthetic-student","degree_id":"synthetic-degree","part_id":20251,
- "source":"approved-final-ledger","finalized":true,
- "courses":[{"course_id":"synthetic-course","course_credits":3,"actual_mark":70,"actual_points":2.5}],
- "semester_gpa":2.5,"cumulative_gpa":2.8}
-```
-
-حقلا GPA الرسميان اختياريان. تعرض الواجهة المعدل الفصلي ضمن ملخص الخطة الفعلية.
 
 ## API والمصادقة
 

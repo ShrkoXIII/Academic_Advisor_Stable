@@ -219,6 +219,115 @@ def test_provider_group_modes_restrict_the_same_exact_target(api_client, mode, c
     assert len(body["recommendations"]) == min(feasible_count, request["top_k"])
 
 
+def test_university_reply_only_works_when_all_supported_policies_give_the_same_plans(api_client):
+    client, _, request = api_client
+    data = request["courses_api_response"]["data"]
+    data["registserRule"].update(MAX_CREDITS="9", MAX_STUDY_CREDITS="12", GRAD_MAX_LOAD="15")
+    request["target_credits"] = 6
+    official = post(client, request)
+    assert official.status_code == 200, official.json()
+    del request["integration_context"]["registration_policy"]
+
+    inferred = post(client, request)
+    assert inferred.status_code == 200, inferred.json()
+    body = inferred.json()
+    assert body["status"] == "ok"
+    assert body["recommendations"] == official.json()["recommendations"]
+    assert body["metadata"]["feasible_plan_count"] == official.json()["metadata"]["feasible_plan_count"] == 6
+
+    components = split_inputs(request)
+    waiting = post(client, components["courses"], "/api/v1/recommendation-inputs/courses")
+    assert waiting.status_code == 202, waiting.json()
+    completed = post(client, components["student"], "/api/v1/recommendation-inputs/student")
+    assert completed.status_code == 200, completed.json()
+    assert completed.json() == body
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ("load", "UNRESOLVED_LOAD_PROFILE"),
+    ("repeat", "UNRESOLVED_ATTEMPT_SCOPE"),
+    ("group", "UNRESOLVED_GROUP_POLICY"),
+])
+def test_registration_policy_still_required_when_it_can_change_the_plan(api_client, change, code):
+    client, engine, request = api_client
+    del request["integration_context"]["registration_policy"]
+    data = request["courses_api_response"]["data"]
+    rows = data["availableCourses"]
+    if change != "group":
+        for row in rows:
+            row["REQUIREMENT_PASSED_CREDITS"] = "0"
+    if change == "load":
+        data["registserRule"]["MAX_STUDY_CREDITS"] = "6"
+    elif change == "repeat":
+        rows[0].update(ATTEMPTS_COUNT="1", LAST_FINISH_STATUS="F", LAST_FINAL_MARK="40",
+                       LAST_REGISTER_SEMESTER_ID="20243")
+
+    response = post(client, request)
+    assert response.status_code == 422, response.json()
+    details = response.json()["error"]["details"]["courses"]
+    assert [issue["code"] for issue in details["errors"]] == [code]
+    assert engine.artifacts.stage1.grade_model.matrices == []
+
+
+@pytest.mark.parametrize("legacy_limits", [False, True])
+def test_repeat_courses_share_the_general_credit_limit(api_client, legacy_limits):
+    client, engine, request = api_client
+    request["target_credits"] = 6
+    rows = request["courses_api_response"]["data"]["availableCourses"]
+    del rows[2:]
+    rows[0].update(ATTEMPTS_COUNT="1", LAST_PART_ID="20243", LAST_FINISH_STATUS="F", LAST_FINAL_MARK="40")
+    rows[1].update(ATTEMPTS_COUNT="2", LAST_PART_ID="20242", LAST_FINISH_STATUS="W", LAST_FINAL_MARK="")
+    if legacy_limits:
+        request["integration_context"]["registration_policy"].update(
+            allowed_failed_repeat_credits=0, allowed_withdrawn_repeat_credits=0,
+        )
+    else:
+        del request["integration_context"]["registration_policy"]
+
+    response = post(client, request)
+    assert response.status_code == 200, response.json()
+    result = response.json()
+    assert result["status"] == "ok"
+    plan = result["recommendations"][0]
+    assert plan["total_credits"] == 6
+    assert {course["course_id"] for course in plan["courses"]} == {row["COURSE_ID"] for row in rows}
+    assert engine.artifacts.stage1.grade_model.matrices[-1]["attempt_number"].tolist() == [2, 3]
+
+
+def test_course_flags_are_authoritative_and_null_passed_credits_equal_zero(api_client):
+    client, _, request = api_client
+    del request["integration_context"]["registration_policy"]
+    rows = request["courses_api_response"]["data"]["availableCourses"]
+    for row in rows:
+        row["REQUIREMENT_PASSED_CREDITS"] = "0"
+    rows[0].update(REQUIREMENT_PASSED_CREDITS=None, STATUS_REASON_CODE="EXCEPTION")
+    rows[1].pop("STATUS_REASON_CODE")
+    rows[2].update(IS_REQUESTABLE="N", STATUS_REASON_CODE="REQUESTABLE")
+    rows.append(dict(rows[0], REQUIREMENT_PASSED_CREDITS="0", STATUS_REASON_CODE="OTHER"))
+
+    response = post(client, request)
+    assert response.status_code == 200, response.json()
+    assert response.json()["status"] == "ok"
+    assert response.json()["metadata"]["candidate_count"] == 3
+
+
+@pytest.mark.parametrize(("flag", "status"), [("N", "no_feasible_plan"), ("Y", "ok")])
+def test_university_elective_flag_is_sufficient_when_other_policy_choices_are_immaterial(api_client, flag, status):
+    client, _, request = api_client
+    del request["integration_context"]["registration_policy"]
+    data = request["courses_api_response"]["data"]
+    data["registserRule"]["MAX_NEW_COURSES"] = "4"
+    for row in data["availableCourses"]:
+        row.update(REQUIREMENT_TYPE_ID="4", REQUIREMENT_PASSED_CREDITS="4")
+    client.app.state.api_service.catalog = sample_catalog(request)
+    request["target_credits"] = 9
+    data["allowRegisterAllOptional"] = flag
+
+    response = post(client, request)
+    assert response.status_code == 200, response.json()
+    assert response.json()["status"] == status
+
+
 @pytest.mark.parametrize("requirement_type", ["2", "4", "6", "R"], ids=[
     "university-elective", "faculty-elective", "program-elective", "other-requirement",
 ])
@@ -328,7 +437,7 @@ def test_source_evidence_errors_keep_component_and_field_diagnostics(api_client)
     rows = request["courses_api_response"]["data"]["availableCourses"]
     rows[0]["ALLOW_REGISTER"] = True
     rows[1]["IS_REQUESTABLE"] = "N"
-    rows[2]["STATUS_REASON_CODE"] = "EXCEPTION"
+    rows[2]["COURSE_NAME_SL"] = None
 
     diagnostics = {}
     for component, payload in split_inputs(request).items():
@@ -352,7 +461,7 @@ def test_source_evidence_errors_keep_component_and_field_diagnostics(api_client)
     assert diagnostics["student"]["summary"]["field_readiness"]["current_gpa_credits"] == "unavailable"
     assert {(issue["code"], issue["field"]) for issue in diagnostics["courses"]["errors"]} == {
         ("INVALID_ELIGIBILITY", "availableCourses[0].ALLOW_REGISTER"),
-        ("UNRESOLVED_EXCEPTION", "availableCourses[2]"),
+        ("MISSING_FIELD", "availableCourses[2].COURSE_NAME_SL"),
     }
     assert diagnostics["courses"]["summary"]["rejected_count"] == 1
 
@@ -374,16 +483,12 @@ def test_withdrawn_repeat_uses_prior_result_even_with_target_registration(
     client, engine, request = api_client
     rows = request["courses_api_response"]["data"]["availableCourses"]
     del rows[1:]
-    rows[0].update(ATTEMPTS_COUNT="2", LAST_REGISTER_SEMESTER_ID=str(request["part_id"]),
+    rows[0].update(ATTEMPTS_COUNT="2", LAST_REGISTER_SEMESTER_ID="20252", LAST_PART_ID="20243",
                    LAST_FINISH_STATUS="W", LAST_FINAL_MARK=prior_mark, FINISH_STATUS=current_status,
                    FINAL_MARK=current_mark)
     policy = request["integration_context"]["registration_policy"]
-    policy["allowed_withdrawn_repeat_credits"] = 0
-    blocked = post(client, request)
-    assert blocked.status_code == 200, blocked.json()
-    assert blocked.json()["status"] == "no_feasible_plan"
-
-    policy["allowed_withdrawn_repeat_credits"] = 3
+    policy.pop("allowed_failed_repeat_credits")
+    policy.pop("allowed_withdrawn_repeat_credits")
     allowed = post(client, request)
     assert allowed.status_code == 200, allowed.json()
     result = allowed.json()
@@ -397,7 +502,7 @@ def test_first_attempt_ignores_current_outcome_and_target_registration(api_clien
     client, engine, request = api_client
     rows = request["courses_api_response"]["data"]["availableCourses"]
     del rows[1:]
-    rows[0].update(LAST_REGISTER_SEMESTER_ID=str(request["part_id"]), LAST_FINISH_STATUS=None,
+    rows[0].update(LAST_REGISTER_SEMESTER_ID="20252", LAST_PART_ID="", LAST_FINISH_STATUS=None,
                    LAST_FINAL_MARK=prior_mark, FINISH_STATUS="F", FINAL_MARK="41")
 
     response = post(client, request)
@@ -438,15 +543,18 @@ def test_duplicate_courses_compare_missing_marks_equally(api_client):
 
 
 @pytest.mark.parametrize(("prior_fields", "latest_part", "expected_code"), [
-    ({}, "20251", "MISSING_PREVIOUS_STATUS"),
-    ({"LAST_FINISH_STATUS": None, "LAST_FINAL_MARK": "0"}, "20251", "MISSING_PREVIOUS_STATUS"),
-    ({"LAST_FINISH_STATUS": None, "LAST_FINAL_MARK": ""}, "20251", "MISSING_PREVIOUS_STATUS"),
-    ({}, "20252", "FUTURE_SOURCE"),
-], ids=["last-fields-absent", "last-mark-only", "last-mark-blank", "future-registration"])
+    ({}, None, "MISSING_PREVIOUS_STATUS"),
+    ({"LAST_FINISH_STATUS": None, "LAST_FINAL_MARK": "0"}, "20243", "MISSING_PREVIOUS_STATUS"),
+    ({"LAST_FINISH_STATUS": None, "LAST_FINAL_MARK": ""}, "", "MISSING_PREVIOUS_STATUS"),
+    ({"LAST_FINISH_STATUS": "F"}, "", "MISSING_PREVIOUS_PART"),
+    ({"LAST_FINISH_STATUS": "F"}, "20251", "FUTURE_SOURCE"),
+    ({"LAST_FINISH_STATUS": "F"}, "20252", "FUTURE_SOURCE"),
+], ids=["last-fields-absent", "last-mark-only", "last-mark-blank", "undated-result", "target-result", "future-result"])
 def test_current_outcome_cannot_supply_a_missing_prior_status(api_client, prior_fields, latest_part, expected_code):
     client, engine, request = api_client
     row = request["courses_api_response"]["data"]["availableCourses"][0]
-    row.update(ATTEMPTS_COUNT="1", LAST_REGISTER_SEMESTER_ID=latest_part, FINISH_STATUS="F", FINAL_MARK="41")
+    row.update(ATTEMPTS_COUNT="1", LAST_REGISTER_SEMESTER_ID="20252", LAST_PART_ID=latest_part,
+               FINISH_STATUS="F", FINAL_MARK="41")
     row.update(prior_fields)
 
     response = post(client, request)
@@ -457,17 +565,15 @@ def test_current_outcome_cannot_supply_a_missing_prior_status(api_client, prior_
 
 
 @pytest.mark.parametrize(("prior_field", "changed_value"), [
-    ("LAST_FINISH_STATUS", "F"), ("LAST_FINAL_MARK", "40"),
+    ("LAST_FINISH_STATUS", "F"), ("LAST_FINAL_MARK", "40"), ("LAST_PART_ID", "20242"),
 ])
 def test_duplicate_courses_compare_prior_evidence_only(api_client, prior_field, changed_value):
     client, _, request = api_client
     rows = request["courses_api_response"]["data"]["availableCourses"]
-    rows[0].update(ATTEMPTS_COUNT="1", LAST_REGISTER_SEMESTER_ID="20243", LAST_FINISH_STATUS="W",
+    rows[0].update(ATTEMPTS_COUNT="1", LAST_REGISTER_SEMESTER_ID="20243", LAST_PART_ID="20243", LAST_FINISH_STATUS="W",
                    LAST_FINAL_MARK="0", FINISH_STATUS="F", FINAL_MARK="42")
-    duplicate = dict(rows[0], FINISH_STATUS="P", FINAL_MARK="89")
+    duplicate = dict(rows[0], LAST_REGISTER_SEMESTER_ID="20252", FINISH_STATUS="P", FINAL_MARK="89")
     rows.append(duplicate)
-    request["integration_context"]["registration_policy"]["allowed_withdrawn_repeat_credits"] = 3
-
     same_prior = post(client, request)
     assert same_prior.status_code == 200, same_prior.json()
     assert same_prior.json()["metadata"]["candidate_count"] == 4

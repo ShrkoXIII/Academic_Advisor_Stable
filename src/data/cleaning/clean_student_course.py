@@ -23,7 +23,12 @@ FINISH_STATUS_MAP = {
 }
 
 
-def clean_student_course(df):
+def prepare_course_attempts(df):
+    """Number attempts before outcome filtering, including ungraded registrations.
+
+    At inference the caller supplies only the student's earlier semesters.
+    No marks, grades or GPA inclusion flags are needed to count attempts.
+    """
     df = clean_column_names(df)
 
     df["register_status"] = (df["register_status"].astype("string").str.strip().str.upper())
@@ -45,8 +50,6 @@ def clean_student_course(df):
         "student_id",
         "course_id",
         "degree_id",
-        "grade_id",
-        "faculty_id",
     ]
     df = clean_id_columns(df, id_columns)
 
@@ -68,6 +71,12 @@ def clean_student_course(df):
     df = df.sort_values(["student_id", "course_id", "part_id", "student_course_id"])
     attempts = df.groupby(["student_id", "degree_id", "course_id"], sort=False)
     df["attempt_number"] = (attempts.cumcount() + 1).astype("Int64")
+    return df
+
+
+def clean_student_course(df):
+    df = prepare_course_attempts(df)
+    df = clean_id_columns(df, ["grade_id", "faculty_id"])
 
     # Finish-only records advance the counter. Supervised outcomes still require
     # a registered course under the existing outcome selection policy.

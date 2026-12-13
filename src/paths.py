@@ -73,6 +73,17 @@ def history_metadata_path(as_of_part, root=None):
     return frozen_history_dir(as_of_part, root) / "metadata.json"
 
 MODEL_DIR = PROJECT_ROOT / "models"
+ANNUAL_MODEL_DIR = MODEL_DIR / "by_year"
+ANNUAL_HOLDOUT_YEARS = (2023, 2024)
+
+
+def annual_model_dir(year, *, project_root=PROJECT_ROOT):
+    """Resolve the separate, immutable deployment for a historical test year."""
+    if type(year) is not int or year not in ANNUAL_HOLDOUT_YEARS:
+        raise ValueError(f"No historical deployment for year {year!r}.")
+    return Path(project_root) / ANNUAL_MODEL_DIR.relative_to(PROJECT_ROOT) / str(year)
+
+
 EVALUATION_DIR = DATA_DIR / "evaluation"
 CATEGORY_LEVELS_PATH = ARTIFACT_DIR / "category_levels.json"
 GRADE_MODEL_PATH = MODEL_DIR / "grade_regressor.txt"
@@ -89,6 +100,7 @@ SHORTLIST_CATEGORY_LEVELS_PATH = SHORTLIST_MODEL_DIR / "category_levels.json"
 TWO_STAGE_MANIFEST_PATH = SHORTLIST_MODEL_DIR / "manifest.json"
 DEMO_MODEL_DIR = MODEL_DIR / "demo"
 DEMO_MANIFEST_PATH = DEMO_MODEL_DIR / "manifest.json"
+DEMO_STAGE2_DIR = DEMO_MODEL_DIR / "stage2"
 FROZEN_HISTORY_INCREMENTAL_DIR = ARTIFACT_DIR / "history_incremental"
 
 PLAN_GPA_COURSE_PREDICTIONS_PATH = EVALUATION_DIR / "plan_gpa_course_predictions_2025.parquet"

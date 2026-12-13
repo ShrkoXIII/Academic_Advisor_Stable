@@ -357,3 +357,68 @@
 - `streamlit_app.py` shows predicted marks, course hours, failure risk, and expected semester GPA for the actual registration in its own table.
 - Updated `test_streamlit_stable.py` and `README_RECOMMENDATION_AR.md` to cover the three-table display and missing predictions.
 - Passed 91 tests and confirmed per-course predictions in Streamlit using a real saved reply pair.
+
+## 2026-12-02 — Use the local demo for Streamlit JSON input
+
+- `streamlit_app.py` offers two input sources. JSON runs the existing demo and University replies still go to FastAPI.
+- `ui_client.py` loads JSON context without HTTP configuration. Updated `README.md` and `README_RECOMMENDATION_AR.md`.
+- `test_streamlit_stable.py` and `verify_release.py` cover source routing, readiness, and plan tables.
+- Passed 194 tests and a JSON smoke test with real archived models. Standard publication stopped on a training-source hash mismatch.
+
+## 2026-12-02 — Publish retrained LightGBM models with cumulative gap features
+
+- Rebuilt the feature tables, fitted both model pairs, regenerated evaluation outputs, and published `models/shortlist` with verified training fingerprints.
+- `paths.py`, `two_stage_artifacts.py`, `build_artifact_manifest.py`, and `demo.py` preserve the pinned archive in `models/demo/stage2`. Updated `README.md`.
+- Updated path, history, and artifact regression tests. Pinned the supported TestClient dependency in `pyproject.toml` and `requirements.lock`.
+- Reproduced 67,569 holdout predictions and passed local HTTP and JSON checks. Full suite passed 1,101 tests with one Windows skip and zero warnings. Live University DNS remains unavailable.
+
+## 2026-12-02 — Identify timed-out Streamlit API requests
+
+- `ui_client.py` names the affected University endpoint or FastAPI and distinguishes connection and response timeouts.
+- `test_ui_client.py` verifies endpoint identification and keeps private request details out of the message. Updated `README.md`.
+- Passed 114 focused tests with warnings treated as errors. Local FastAPI was ready. The University hostname configured on Windows still failed DNS resolution.
+
+## 2026-12-03 — Package the offline beta assets
+
+- Updated `tools/prepare_release.py` to include the verified offline demo bundle and Arabic guide, and use the current frozen-history loader.
+- Removed the obsolete build manifest from the runtime package prerequisites; serving and the offline demo load without it.
+- The local demo loaded both model stages and produced three plans for a synthetic registration.
+
+## 2026-12-03 — Allow more time for FastAPI recommendation responses
+
+- `ui_client.py` uses a separate configurable response timeout for direct recommendations. Streamlit displays a spinner while plans are calculated.
+- Updated `.env.example`, `README.md`, and `test_ui_client.py`. Passed 107 focused tests with warnings treated as errors.
+- A synthetic request with 18,564 feasible plans returned HTTP 200 in 252 seconds. The recommendation response timeout defaults to 300 seconds.
+
+## 2026-12-05 — Document academic performance and release readiness
+
+- Filled `docs/limitations.md` with the Arabic handover assessment, observed course combinations, semester and cumulative GPA comparisons, and criteria for rollout.
+- Reproduced the deployed predictions on 67,569 marks and 12,720 observed plans. All 220 selected tests passed.
+- The source packaging check remains blocked by a tracked environment file.
+
+## 2026-12-12 — توثيق تاريخ المرشد الأكاديمي وقرارات التنفيذ
+
+- أضيف `docs/reports/PROJECT_HISTORY_AND_ENGINEERING_GUIDE_AR.md` لتتبع 31 محادثة ومقارنة العثرات والقرارات بالكود الحالي.
+- رُبط الدليل من `README.md` لتسهيل الوصول إلى قاموس الميزات وخريطة التغيير والتشخيص وحدود الاعتماد.
+- نجح 597 اختباراً محلياً وتطابقت تنبؤات النماذج الأربعة على 67,569 صفاً لكل نموذج دون تدريب أو اتصال بالجامعة.
+
+## 2026-12-13 — نماذج سنوية ومقارنة الخطتين وحساب التراكمي
+
+- أضيفت حزمتا 2023 و2024 وست لقطات تاريخية مع إبقاء النموذج الأساسي في `paths.py` و`modeling/{train_by_year,build_artifact_manifest}.py` و`recommendation/annual.py`.
+- فُصل التسجيل المحلي عن المقترح وحُفظ عدّاد الإعادات في `api/{app,schemas,service,semester,timeline_data,agpa,adapters/courses,validators/{courses,student}}.py` و`clean_student_course.py` و`observed_plan.py`.
+- أضيفت مقارنة الفصول وإعدادات الجامعة في `academic_advisor_streamlit/{timeline,views,streamlit_app,ui_client,demo}.py` و`.env.example` و`README.md`.
+- نجح 1189 اختباراً وتخطّى Windows اختباراً واحداً. تحقّقنا من ثمانية فصول محلياً بخدمات جامعة محاكاة لتعذّر حلّ اسم الخادم.
+
+## 2026-12-13 — قراءة تراكمي الجامعة واستعادة الفصول الغائبة عن الملخّص
+
+- يقرأ `src/api/agpa.py` القيمة الرقمية من `data` عند نجاح الطلب، ويختبر `tests/unit/test_agpa.py` صيغ النجاح والرفض.
+- يطابق `src/api/{timeline_data,semester}.py` ساعات التسجيل المحلي بردّ الفصل لعرض المعدلات دون تمريرها للنموذج.
+- يجمع `tools/academic_advisor_streamlit/{timeline,streamlit_app}.py` تواريخ التسجيل وينبّه لقيود الإتاحة بعد التسجيل، مع شرح في `README.md`.
+- غطّى `tests/integration/test_semester_evaluations.py` الملخّصات الناقصة والقبول المتأخر. نجح 1215 اختباراً وتخطّى Windows واحداً، وطابقت المحاكاة ثمانية فصول.
+
+## 2026-12-13 — اختيار أعلى عدد ساعات ممكن للخطة المقترحة
+
+- تختار `src/recommendation/{constraints,inputs,two_stage_engine}.py` أعلى مجموع صالح عند تعذّر بلوغ السقف قبل ترتيب الخطط.
+- أضافت `src/api/{schemas,service,semester}.py` خيار تعظيم الساعات مع حفظ الحد الأدنى وطلبات الساعات الدقيقة.
+- تفعّل `tools/academic_advisor_streamlit/{views,streamlit_app}.py` الخيار وتعرض السقف والساعات المختارة. حُدّث `README.md` و`docs/README_RECOMMENDATION_AR.md`.
+- غطّت `tests/unit/test_two_stage_constraints.py` و`tests/integration/{test_api_stable,test_semester_evaluations}.py` القيود والتراكمي. نجح 1227 اختباراً وتخطّى Windows واحداً.

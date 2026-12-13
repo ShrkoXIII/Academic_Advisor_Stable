@@ -273,6 +273,9 @@ class TwoStagePlanRecommender:
             "current_gpa_credits_source": "snapshot.current_gpa_credits",
             "projected_gpa_method": "standard_additive_without_repeat_replacement",
         }
+        if "requested_credits" in prepared.request_metadata:
+            metadata.update(credit_policy="highest_feasible",
+                            requested_credits=prepared.request_metadata["requested_credits"])
         if constraints.requirement_group_policies is not None:
             metadata["requirement_group_remaining_credits"] = constraints.requirement_group_policies
         if constraints.completion_overflow_group_ids:

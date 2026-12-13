@@ -20,6 +20,7 @@ from src.api.validators.common import ApiError, identity as api_identity
 
 
 MAX_REMOTE_BYTES = 8 * 1024 * 1024
+DEFAULT_RECOMMENDATION_TIMEOUT = 300
 
 
 class ClientError(RuntimeError):
@@ -104,6 +105,20 @@ def _valid_url(value: str, name: str) -> str:
     return value.rstrip("/")
 
 
+def _load_environment(env_path: Path | None = None) -> Path:
+    from dotenv import load_dotenv
+
+    root = Path(__file__).resolve().parents[2]
+    default_env = root / ".env.local" if (root / ".env.local").is_file() else root / ".env"
+    load_dotenv(dotenv_path=env_path or default_env, override=False)
+    return root
+
+
+def _context_file(root: Path) -> Path | None:
+    value = os.getenv("ADVISOR_UI_INTEGRATION_CONTEXT_FILE", "").strip()
+    return root / Path(value).expanduser() if value else None
+
+
 @dataclass(frozen=True)
 class Config:
     fastapi_base: str
@@ -122,17 +137,11 @@ class Config:
     upstream_headers: dict[str, str] = field(default_factory=dict)
     upstream_ca_bundle: Path | None = None
     dev_insecure_tls_host: str = ""  # DEV ONLY: upstream hostname allowed to skip TLS verification
+    recommendation_timeout: float = DEFAULT_RECOMMENDATION_TIMEOUT
 
     @classmethod
     def from_env(cls, env_path: Path | None = None) -> "Config":
-        from dotenv import load_dotenv
-        root = Path(__file__).resolve().parents[2]
-        default_env = root / ".env.local" if (root / ".env.local").is_file() else root / ".env"
-        load_dotenv(dotenv_path=env_path or default_env, override=False)
-        def project_file(value):
-            candidate = Path(value).expanduser()
-            return candidate if candidate.is_absolute() else Path(__file__).resolve().parents[2] / candidate
-        context = os.getenv("ADVISOR_UI_INTEGRATION_CONTEXT_FILE", "").strip()
+        root = _load_environment(env_path)
         certificate = os.getenv("ADVISOR_UI_BACKEND_CA_BUNDLE", "").strip()
         insecure_host = os.getenv("ADVISOR_UI_DEV_INSECURE_TLS_HOST", "").strip().lower()
         if insecure_host and (not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", insecure_host)
@@ -140,7 +149,7 @@ class Config:
             raise ClientError("ADVISOR_UI_DEV_INSECURE_TLS_HOST يجب أن يكون اسم خادم واحداً فقط، دون https:// أو مسار.")
         if insecure_host and certificate:
             raise ClientError("لا تفعّل تجاوز شهادة HTTPS وملف CA في الوقت نفسه؛ اختر إعداداً واحداً.")
-        ca_bundle = project_file(certificate).resolve() if certificate else None
+        ca_bundle = (root / Path(certificate).expanduser()).resolve() if certificate else None
         if ca_bundle is not None and not ca_bundle.is_file():
             raise ClientError("ملف شهادة neptune المحدد في ADVISOR_UI_BACKEND_CA_BUNDLE غير موجود أو ليس ملفاً.")
         if insecure_host:
@@ -156,6 +165,14 @@ class Config:
             raise ClientError("ADVISOR_UI_HTTP_TIMEOUT يجب أن يكون رقماً.") from exc
         if not 0 < timeout <= 300:
             raise ClientError("مهلة الاتصال يجب أن تكون بين صفر و300 ثانية.")
+        try:
+            recommendation_timeout = float(os.getenv(
+                "ADVISOR_UI_RECOMMENDATION_TIMEOUT", str(DEFAULT_RECOMMENDATION_TIMEOUT),
+            ))
+        except ValueError as exc:
+            raise ClientError("ADVISOR_UI_RECOMMENDATION_TIMEOUT يجب أن يكون رقماً.") from exc
+        if not 0 < recommendation_timeout <= 600:
+            raise ClientError("مهلة انتظار التوصية يجب أن تكون أكبر من صفر وحتى 600 ثانية.")
         method = os.getenv("ADVISOR_UI_HISTORY_METHOD", "GET").upper().strip()
         if method not in {"GET", "POST"}:
             raise ClientError("ADVISOR_UI_HISTORY_METHOD يجب أن تكون GET أو POST.")
@@ -172,10 +189,11 @@ class Config:
             admin_key=os.getenv("ADVISOR_UI_ADMIN_KEY", os.getenv("ADVISOR_ADMIN_API_KEY", "")),
             upstream_bearer=os.getenv("ADVISOR_UI_BACKEND_TOKEN", os.getenv("ADVISOR_BACKEND_TOKEN", "")),
             timeout=timeout,
-            context_file=project_file(context) if context else None,
+            context_file=_context_file(root),
             upstream_headers=_env_headers(),
             upstream_ca_bundle=ca_bundle,
             dev_insecure_tls_host=insecure_host,
+            recommendation_timeout=recommendation_timeout,
         )
 
 
@@ -210,12 +228,14 @@ def student_degree_id(response: dict[str, Any], student_id: str, part_id: int) -
     return str(degree_id)
 
 
-def load_context(config: Config, *, student_id: str, degree_id: str,
+def load_context(config: Config | None, *, student_id: str, degree_id: str,
                  part_id: int) -> tuple[dict[str, Any], dict[str, Any]]:
-    if config.context_file is None:
+    """Load request-bound evidence, including for JSON mode without an HTTP config."""
+    context_file = _context_file(_load_environment()) if config is None else config.context_file
+    if context_file is None:
         return {}, {}
     try:
-        contents = parse_json(config.context_file.read_text(encoding="utf-8-sig"))
+        contents = parse_json(context_file.read_text(encoding="utf-8-sig"))
     except OSError as exc:
         raise ClientError("تعذر قراءة ملف integration_context المحدد في .env.") from exc
     if set(contents) - {"identity", "student", "courses"} or not all(
@@ -265,7 +285,8 @@ class HttpClient:
         self.session.trust_env = False  # do not send credentials through ambient proxies
 
     def _call(self, method: str, url: str, *, params=None, data=None, upstream=False, admin=False,
-              public_health=False, include_raw=False) -> tuple:
+              public_health=False, include_raw=False, endpoint="FastAPI", read_timeout=None) -> tuple:
+        read_timeout = self.config.timeout if read_timeout is None else read_timeout
         headers = {"Accept": "application/json"}
         if upstream:
             headers.update(self.config.upstream_headers)
@@ -289,7 +310,7 @@ class HttpClient:
                     and urlsplit(url).hostname == self.config.dev_insecure_tls_host):
                 verify = False
             with self.session.request(method, url, params=params, data=encode_json(data) if data is not None else None,
-                                      headers=headers, timeout=self.config.timeout, allow_redirects=False,
+                                      headers=headers, timeout=(self.config.timeout, read_timeout), allow_redirects=False,
                                       stream=True, verify=verify) as response:
                 if 300 <= response.status_code < 400:
                     raise ClientError("تم رفض redirect لحماية روابط ومفاتيح API.")
@@ -304,14 +325,25 @@ class HttpClient:
                 status = response.status_code
                 safe_headers = {"X-Request-ID": response.headers.get("X-Request-ID", "")}
                 return (status, parsed, safe_headers, b"".join(chunks)) if include_raw else (status, parsed, safe_headers)
+        except requests.exceptions.ConnectTimeout as exc:
+            raise ClientError(
+                f"انتهت مهلة فتح الاتصال مع {endpoint} بعد {self.config.timeout:g} ثانية. تحقق من العنوان والمنفذ."
+            ) from exc
         except requests.exceptions.Timeout as exc:
-            raise ClientError("انتهت مهلة الاتصال بالـAPI؛ تحقق من تشغيل السيرفر والشبكة.") from exc
+            raise ClientError(
+                f"انتهت مهلة انتظار رد {endpoint} بعد {read_timeout:g} ثانية."
+            ) from exc
         except requests.exceptions.SSLError as exc:
-            raise ClientError("فشل التحقق من شهادة HTTPS الخاصة بالـAPI. اطلب شهادة CA الموثوقة من مسؤول الشبكة وحدد مسارها في ADVISOR_UI_BACKEND_CA_BUNDLE.") from exc
+            message = f"فشل التحقق من شهادة HTTPS الخاصة بـ {endpoint}."
+            if upstream:
+                message += " اطلب شهادة CA الموثوقة واضبط ADVISOR_UI_BACKEND_CA_BUNDLE."
+            raise ClientError(message) from exc
         except requests.exceptions.ConnectionError as exc:
-            raise ClientError("تعذر فتح اتصال بالـAPI؛ تحقق من العنوان والمنفذ وأن السيرفر ما زال يعمل.") from exc
+            raise ClientError(
+                f"تعذّر الاتصال مع {endpoint} أو قراءة الرد. تحقق من اسم الخادم والمنفذ واتصال الشبكة."
+            ) from exc
         except requests.RequestException as exc:
-            raise ClientError("فشل طلب HTTP؛ تحقق من إعدادات الاتصال.") from exc
+            raise ClientError(f"فشل طلب HTTP إلى {endpoint}. تحقق من إعدادات الاتصال.") from exc
 
     def health(self) -> tuple[int, dict]:
         """Check the public FastAPI /health endpoint without requiring an API key."""
@@ -321,7 +353,7 @@ class HttpClient:
         return code, payload
 
     def upstream_get(self, url: str, params: dict, *, endpoint="واجهة الجامعة") -> dict:
-        code, response, _ = self._call("GET", url, params=params, upstream=True)
+        code, response, _ = self._call("GET", url, params=params, upstream=True, endpoint=endpoint)
         if not 200 <= code < 300:
             raise ClientError(f"{endpoint} أعادت HTTP {code} لطلب GET بمعاملات {', '.join(params)}.")
         if response.get("success") is False:
@@ -352,7 +384,8 @@ class HttpClient:
         if self.config.history_method == "GET":
             response = self.upstream_get(self.config.history_url, values, endpoint="History API")
         else:
-            code, response, _ = self._call("POST", self.config.history_url, data=values, upstream=True)
+            code, response, _ = self._call("POST", self.config.history_url, data=values, upstream=True,
+                                           endpoint="History API")
             if not 200 <= code < 300:
                 raise ClientError(f"History API أعادت HTTP {code} لطلب POST بمعاملات {', '.join(values)}.")
         data = response.get("data", response)
@@ -377,7 +410,11 @@ class HttpClient:
     def advisor(self, method: str, path: str, *, data=None, admin=False) -> tuple[int, dict, dict]:
         if not path.startswith("/") or path.startswith("//"):
             raise ClientError("مسار FastAPI غير صالح.")
-        return self._call(method, self.config.fastapi_base + path, data=data, admin=admin)
+        recommendation = method.upper() == "POST" and path in {
+            "/api/v1/recommendations", "/recommend", "/api/v1/semester-evaluations",
+        }
+        return self._call(method, self.config.fastapi_base + path, data=data, admin=admin,
+                          read_timeout=self.config.recommendation_timeout if recommendation else None)
 
     def submit_pair(self, student_payload: dict, courses_payload: dict) -> list[tuple[str, int, dict]]:
         results = []
@@ -395,7 +432,7 @@ class HttpClient:
         status, response, _, body = self._call(
             "GET", self.config.student_url,
             params=mapping_values(self.config.student_params, student_id=student_id, part_id=part_id),
-            upstream=True, include_raw=True,
+            upstream=True, include_raw=True, endpoint="Student API",
         )
         if not 200 <= status < 300 or response.get("success") is False:
             raise ClientError(f"Student API returned unsuccessful HTTP {status}.")
@@ -408,7 +445,7 @@ class HttpClient:
         status, response, _, body = self._call(
             "GET", self.config.courses_url,
             params=mapping_values(self.config.courses_params, student_id=student_id, degree_id=degree_id, part_id=part_id),
-            upstream=True, include_raw=True,
+            upstream=True, include_raw=True, endpoint="Courses API",
         )
         if not 200 <= status < 300 or response.get("success") is False:
             raise ClientError(f"Courses API returned unsuccessful HTTP {status}.")
@@ -424,10 +461,12 @@ class HttpClient:
         values = mapping_values(self.config.history_params, part_id=part_id)
         if self.config.history_method == 'GET':
             status, response, _, body = self._call(
-                'GET', self.config.history_url, params=values, upstream=True, include_raw=True)
+                'GET', self.config.history_url, params=values, upstream=True, include_raw=True,
+                endpoint="History API")
         else:
             status, response, _, body = self._call(
-                'POST', self.config.history_url, data=values, upstream=True, include_raw=True)
+                'POST', self.config.history_url, data=values, upstream=True, include_raw=True,
+                endpoint="History API")
         if not 200 <= status < 300 or response.get('success') is False:
             raise ClientError(f"History API returned unsuccessful HTTP {status}.")
         data = response.get('data', response)

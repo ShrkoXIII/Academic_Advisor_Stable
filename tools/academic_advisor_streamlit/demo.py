@@ -24,14 +24,17 @@ class DemoService(ApiService):
 
     def score_observed(self, snapshot, courses, *, history_as_of_part):
         return self._scoring_worker.submit(
-            predict_observed_plan, self.engine, snapshot, courses, history_as_of_part=history_as_of_part,
+            predict_observed_plan, self.engine_for_part(snapshot["part_id"]), snapshot, courses,
+            history_as_of_part=history_as_of_part,
         ).result()
 
     def _refresh_history_manager(self):
         """Keep the demo on the verified base history."""
 
     def validate_student(self, request):
-        return adapt_student(request, settings=self.settings, grade_scale=self.grade_scale, gap_at_target=True)
+        from src.recommendation.annual import HISTORICAL_CUTOFFS
+        historical = int(request["part_id"]) // 10 in HISTORICAL_CUTOFFS
+        return adapt_student(request, settings=self.settings, grade_scale=self.grade_scale, gap_at_target=not historical)
 
 
 def load_demo_service():
@@ -40,8 +43,9 @@ def load_demo_service():
     if (manifest.get("student_gap_definition") != DEMO_GAP_DEFINITION
             or manifest.get("ranking_approval") != UNAPPROVED_RANKING):
         raise ValueError("Incompatible evaluation bundle.")
+    stage2_directory = paths.DEMO_STAGE2_DIR if paths.DEMO_STAGE2_DIR.exists() else None
     artifacts = load_manifest_assets(manifest, project_root=paths.PROJECT_ROOT,
-                                     shortlist_directory=paths.DEMO_MODEL_DIR)
+                                     shortlist_directory=paths.DEMO_MODEL_DIR, stage2_directory=stage2_directory)
     engine = TwoStagePlanRecommender(
         artifacts, FrozenHistoryManager.load(),
         stage1_shortlist_strategy=RankingStrategy(stage="stage1", name="pareto"),

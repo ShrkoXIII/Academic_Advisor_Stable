@@ -1,6 +1,6 @@
 """Pure requirement and official-repeat credit limits for the payload core."""
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 
 import numpy as np
@@ -206,3 +206,45 @@ def enumerate_feasible_plan_indices(candidates, constraints, *, search_stats=Non
             if search_stats is not None:
                 search_stats["feasible_plan_count"] += 1
             yield plan
+
+
+def highest_feasible_load(candidates, constraints, minimum):
+    """Resolve an automatic ceiling to one exact load before either model runs.
+
+    Only eligible, deduplicated courses contribute to reachable sums. An arithmetic
+    match still has to pass the same registration checks as a ranked plan.
+    """
+    minimum = _credit_value(minimum, "fallback_min_credits")
+    ceiling = constraints.target_credits
+    if minimum > ceiling:
+        raise ValueError("The minimum load exceeds its ceiling.")
+    if candidates.empty or minimum == ceiling:
+        return constraints
+
+    credits = tuple(_credit_value(value, "course_credits") for value in candidates.course_credits)
+    upper = min(ceiling, sum_credit_values(credits))
+    if upper == 0 or upper < minimum:
+        return constraints
+
+    def at_load(load):
+        trial = constraints if load == ceiling else replace(constraints, target_credits=load)
+        if next(enumerate_feasible_plan_indices(candidates, trial), None) is not None:
+            return trial
+        return None
+
+    # The ceiling or the complete roster usually fits. Avoid computing other sums then.
+    selected = at_load(upper)
+    if selected is not None:
+        return selected
+    reachable = {Decimal(0)}
+    for credit in credits:
+        reachable |= {total for prior in reachable
+                      if (total := sum_credit_values((prior, credit))) < upper}
+    for load in sorted(reachable, reverse=True):
+        if load < minimum or load == 0:
+            break
+        selected = at_load(load)
+        if selected is not None:
+            return selected
+    # Retain the requested ceiling for the existing no_feasible_plan response.
+    return constraints

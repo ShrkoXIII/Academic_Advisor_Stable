@@ -45,7 +45,12 @@ def build_example(catalog):
     data = request["student_api_response"]["data"]
     for row in [data["studentDegreeInfo"], *data["studentSummaryInfo"]]:
         row.update(STUDENT_ID=student, DEGREE_ID=degree)
-    template = request["courses_api_response"]["data"]["availableCourses"][0]
+    course_data = request["courses_api_response"]["data"]
+    rules = course_data["registserRule"]
+    for key in ("MIN_CREDITS", "MAX_CREDITS", "MIN_STUDY_CREDITS", "MAX_STUDY_CREDITS",
+                "GRAD_MIN_LIMIT", "GRAD_MAX_LOAD"):
+        rules[key] = str(request["target_credits"])
+    template = course_data["availableCourses"][0]
     rows, modes = [], {}
     for index, row in enumerate(selected.to_dict("records")):
         group = f"release-group-{index}"
@@ -55,7 +60,7 @@ def build_example(catalog):
             COURSE_CREDITS=float(row["course_credits"]), REQUIREMENT_TYPE_ID=str(row["requirement_type_id"]),
             REQUIREMENT_ID=group, CREDITS_COUNT=float(row["credits_count"]), REQUIREMENT_PASSED_CREDITS=0,
             YEAR_ORDER=int(row["year_order"]), SEMESTER_ORDER=int(row["semester_order"])))
-    request["courses_api_response"]["data"]["availableCourses"] = rows
+    course_data["availableCourses"] = rows
     request["integration_context"]["registration_policy"]["requirement_group_modes"] = modes
     registration = {key: request[key] for key in ("student_id", "degree_id", "part_id")}
     registration.update(source="synthetic-release-registration-not-university-evidence",
@@ -64,18 +69,18 @@ def build_example(catalog):
 
 
 def probe(api_url, streamlit_url):
-    """Real HTTP and real fitted models; no mocked transport or model objects."""
+    """Check real FastAPI HTTP and fitted models with simulated University replies."""
     import pandas as pd
     import requests
     from streamlit.testing.v1 import AppTest
     from src import paths
     from src.features.frozen_history import load_frozen_history
     from src.recommendation.two_stage_engine import TwoStagePlanRecommender
-    from tools.academic_advisor_streamlit.ui_client import Config
+    from tools.academic_advisor_streamlit.ui_client import Config, HttpClient
     config = Config.from_env()
-    engine = TwoStagePlanRecommender.load()
+    TwoStagePlanRecommender.load()
     for cutoff in (20243, 20251):
-        load_frozen_history(cutoff, dataset_version="V2")
+        load_frozen_history(cutoff)
     print("Four delivered models, both frozen prefixes and approval contracts loaded", flush=True)
     assert requests.get(api_url + "/health", timeout=15).json()["recommendation_readiness"]["ready"]
     assert requests.get(streamlit_url + "/_stcore/health", timeout=15).text == "ok"
@@ -95,7 +100,6 @@ def probe(api_url, streamlit_url):
     print("Real HTTP JSON contract returned three plans with marks, points and GPAs", flush=True)
     identity = {key: registration[key] for key in ("student_id", "degree_id", "part_id")}
     courses = request["courses_api_response"]
-    courses["data"]["registserRule"]["MAX_CREDITS"] = str(request["target_credits"])
     with tempfile.TemporaryDirectory(prefix="release-registration-") as directory:
         fixture = Path(directory) / "student_courses.parquet"
         context = request["integration_context"]
@@ -111,16 +115,25 @@ def probe(api_url, streamlit_url):
             for course in registration["courses"]
         ]).to_parquet(fixture, index=False)
         with (patch.object(paths, "STUDENT_COURSE_PATH", fixture),
-              patch.dict(os.environ, {"ADVISOR_UI_INTEGRATION_CONTEXT_FILE": str(context_file)})):
+              patch.dict(os.environ, {"ADVISOR_UI_INTEGRATION_CONTEXT_FILE": str(context_file),
+                                      "ADVISOR_UI_FASTAPI_URL": api_url}),
+              patch.object(HttpClient, "student", return_value=request["student_api_response"]) as student_api,
+              patch.object(HttpClient, "courses", return_value=courses) as courses_api,
+              patch.object(HttpClient, "frozen_history", return_value={
+                  "part_id": request["history_as_of_part"], "statistics_row_count": 1,
+              }) as history_api):
             app = AppTest.from_file(
                 str(ROOT / "tools/academic_advisor_streamlit/streamlit_app.py"), default_timeout=60,
             ).run()
             assert not app.exception
-            app.number_input(key="saved_target_part").set_value(request["part_id"])
-            app.number_input(key="saved_history_part").set_value(request["history_as_of_part"])
-            for key, response in (("saved_student", request["student_api_response"]), ("saved_courses", courses)):
-                app.file_uploader(key=key).set_value((f"{key}.json", json.dumps(response).encode(), "application/json"))
+            app.sidebar.radio(key="input_source").set_value("واجهات الجامعة").run()
+            app.text_input[0].set_value(request["student_id"])
+            app.number_input[0].set_value(request["part_id"])
+            app.number_input[1].set_value(request["history_as_of_part"])
             app.button(key="run_evaluation").click().run()
+            student_api.assert_called_once_with(request["student_id"], request["part_id"])
+            courses_api.assert_called_once_with(request["student_id"], request["degree_id"], request["part_id"])
+            history_api.assert_called_once_with(request["history_as_of_part"])
     assert not app.exception
     evaluation = app.session_state["evaluation"]
     assert evaluation["request"]["top_k"] == 1
@@ -136,7 +149,7 @@ def probe(api_url, streamlit_url):
     assert actual.mark.isna().all() and recommended.mark.between(0, 100).all()
     assert actual.fail_risk_pct.between(0, 100).all() and recommended.fail_risk_pct.between(0, 100).all()
     print("Streamlit rendered the registered plan and top recommendation with hours, available marks and GPA, and predicted failure risk", flush=True)
-    print("Synthetic student/registration only; no university connection or real-student acceptance established", flush=True)
+    print("Streamlit used simulated university replies and a synthetic student registration", flush=True)
 
 
 def stop_owned(process):

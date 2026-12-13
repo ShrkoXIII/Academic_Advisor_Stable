@@ -84,7 +84,9 @@ class RecommendationOptions(Envelope):
     target_credits: Decimal | None = None
     min_credits: Decimal | None = None
     max_credits: Decimal | None = None
+    maximize_available_credits: StrictBool = False
     top_k: StrictInt = Field(default=3, ge=1, le=50)
+    calculate_agpa: StrictBool = False
     mode: Literal["normal", "backtesting"] = "normal"
 
     @model_validator(mode="after")
@@ -99,6 +101,19 @@ class RecommendationOptions(Envelope):
 
 class RecommendationRequest(StudentValidationRequest, RecommendationOptions):
     courses_api_response: dict
+
+
+class SemesterEvaluationRequest(RecommendationRequest):
+    """Compare two plans against the same immediately preceding frozen history."""
+    mode: Literal["normal"] = "normal"
+
+    @model_validator(mode="after")
+    def credit_mode(self):
+        if self.target_credits is None and self.min_credits is None and self.max_credits is None:
+            # The semester endpoint can still predict the registered plan
+            # when the university does not supply a proposal limit.
+            return self
+        return super().credit_mode()
 
 
 class StudentInputRequest(StudentValidationRequest):

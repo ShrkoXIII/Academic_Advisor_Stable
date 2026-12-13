@@ -37,6 +37,13 @@ def extract_student_info(request, result):
     if not isinstance(info, Mapping) or not isinstance(histories, list):
         raise ApiError("INVALID_STUDENT_SHAPE", "Student degree information and summary rows are required.")
     check_record_identity(info, expected, required=True)
+    if info.get("START_TOTAL_REG_CREDITS") is not None:
+        opening = number(info["START_TOTAL_REG_CREDITS"], "START_TOTAL_REG_CREDITS")
+        if (info.get(OPENING_REGISTERED_CREDITS) is not None
+                and number(info[OPENING_REGISTERED_CREDITS], OPENING_REGISTERED_CREDITS) != opening):
+            raise ApiError("CONFLICTING_ALIASES", "Opening registered credit balances disagree.",
+                           field=OPENING_REGISTERED_CREDITS)
+        info = {**info, OPENING_REGISTERED_CREDITS: opening}
     academic_info = data.get("studentAcademicInfo", info)
     if not isinstance(academic_info, Mapping):
         raise ApiError("INVALID_STUDENT_SHAPE", "studentAcademicInfo must be a record.", field="studentAcademicInfo")

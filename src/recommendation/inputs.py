@@ -9,7 +9,7 @@ import pandas as pd
 from src.data.cleaning.cleaning_utils import clean_id
 from src.data.academic_calendar import is_regular_semester
 
-from .constraints import PlanConstraints, normalize_requirement_policies
+from .constraints import PlanConstraints, highest_feasible_load, normalize_requirement_policies
 from .course_status import classify_candidate_status
 from .registration_policy import resolve_credit_bounds
 
@@ -223,4 +223,8 @@ def prepare_recommendation_payloads(*, student_payload, request_payload):
     missing = set(candidates.plan_requirement_type_id) - constraints.requirement_policies.keys()
     if missing:
         raise ValueError(f"Missing requirement policies for candidates: {sorted(missing)}")
+    if request_payload.get("fallback_min_credits") is not None:
+        minimum = request_payload["fallback_min_credits"]
+        metadata.update(requested_credits=constraints.target_credits, fallback_min_credits=minimum)
+        constraints = highest_feasible_load(candidates, constraints, minimum)
     return PreparedRecommendationInputs(snapshot, candidates, constraints, metadata)

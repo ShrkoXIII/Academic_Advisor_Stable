@@ -11,7 +11,8 @@ from starlette.concurrency import run_in_threadpool
 
 from .schemas import StudentValidationRequest, CoursesValidationRequest, RecommendationRequest, HistoryDeltaRequest
 from .schemas import HistoryModeRequest, HistoryInitializeRequest, HistoryCommitRequest, HistoryActivationRequest
-from .schemas import StudentInputRequest, CoursesInputRequest
+from .schemas import StudentInputRequest, CoursesInputRequest, SemesterEvaluationRequest
+from .semester import evaluate_semester
 from .service import ApiService
 from .settings import ApiSettings
 from .validators.common import ApiError, json_safe
@@ -34,7 +35,8 @@ class DecimalRoute(APIRoute):  ## يرث من APIRoute
             try:
                 decimal_request = DecimalRequest(request.scope, request.receive)
                 if request.method == "POST" and request.url.path in {
-                        "/api/v1/recommendation-inputs/student", "/api/v1/recommendation-inputs/courses"}:
+                        "/api/v1/recommendation-inputs/student", "/api/v1/recommendation-inputs/courses",
+                        "/api/v1/semester-evaluations"}:
                     limit = request.app.state.api_service.settings.request_max_payload_bytes
                     chunks, size = [], 0
                     async for chunk in decimal_request.stream():
@@ -133,6 +135,11 @@ def create_app(*, settings=None, service=None):
     async def recommend(body: RecommendationRequest):
         result = await run_in_threadpool(api.recommend, body.model_dump())
         return JSONResponse(content=json_safe(recommendation_body(result)))
+
+    @app.post("/api/v1/semester-evaluations", dependencies=[Depends(service_auth)])
+    async def evaluate(body: SemesterEvaluationRequest):
+        result = await run_in_threadpool(evaluate_semester, api, body.model_dump())
+        return JSONResponse(content=json_safe(result), headers={"Cache-Control": "no-store"})
 
     def input_response(state, *, lookup=False):
         headers = {"X-Request-ID": state["request_id"]}

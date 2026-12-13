@@ -210,7 +210,19 @@ def test_demo_publication_checks_archived_schema_and_uses_separate_manifest(arti
     assert manifest["student_gap_definition"] == artifacts.DEMO_GAP_DEFINITION
     assert manifest["ranking_approval"] == artifacts.UNAPPROVED_RANKING
     assert not (artifact_root / PROMOTED_DIR).exists()
-    assert artifacts.load_manifest_assets(manifest, project_root=artifact_root, shortlist_directory=bundle)
+    archived_stage2 = bundle / "stage2"
+    stage2_files = (*artifacts.artifact_relative_paths("stage2").values(),
+                    manifest["stages"]["stage2"]["provenance"]["metadata_path"])
+    for relative in stage2_files:
+        original = artifact_root / relative
+        assert (archived_stage2 / original.name).read_bytes() == original.read_bytes()
+        original.write_bytes(b"fresh production artifact")
+    assert artifacts.load_manifest_assets(manifest, project_root=artifact_root, shortlist_directory=bundle,
+                                          stage2_directory=archived_stage2)
+    (archived_stage2 / "model_metadata.json").write_bytes(b"changed archived metadata")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        artifacts.load_manifest_assets(manifest, project_root=artifact_root, shortlist_directory=bundle,
+                                       stage2_directory=archived_stage2)
 
 
 def test_promotion_copies_exact_bytes_and_archives_original_provenance(artifact_root):

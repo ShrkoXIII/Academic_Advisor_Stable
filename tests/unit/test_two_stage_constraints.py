@@ -207,6 +207,31 @@ def test_missing_candidate_constraint_column_rejects(column):
         list(constraints.enumerate_feasible_plan_indices(rows, request()))
 
 
+def test_automatic_target_keeps_fractional_totals_and_optional_zero_credit_courses():
+    rows = candidates(["2.75", "1.5", "1.25", "0"], ["NEW"] * 4)
+    original = request(target="4.15")
+    selected = constraints.highest_feasible_load(rows, original, "2.5")
+    assert selected.target_credits == Decimal("4")
+    assert original.target_credits == Decimal("4.15")
+    assert list(constraints.enumerate_feasible_plan_indices(rows, selected)) == [(0, 2, 3), (0, 2)]
+
+
+def test_largest_reachable_sum_must_also_pass_repeat_and_group_limits():
+    rows = candidates([4, 3, 2, 1], ["FAILED_RETAKE", "NEW", "NEW", "WITHDRAWN_RETAKE"])
+    rows["requirement_group_id"] = ["G", "A", "A", "B"]
+    original = constraints.PlanConstraints(9, {"R": 10}, 3, 1, {"G": 4, "A": 4, "B": 1})
+    selected = constraints.highest_feasible_load(rows, original, 3)
+    assert selected.target_credits == 4
+    assert list(constraints.enumerate_feasible_plan_indices(rows, selected)) == [(1, 3)]
+
+
+@pytest.mark.parametrize("values,minimum", [([], 0), ([0, 0], 0), ([1, 2], 4)])
+def test_automatic_load_never_promotes_empty_zero_or_below_minimum_plans(values, minimum):
+    rows = candidates(values, ["NEW"] * len(values))
+    selected = constraints.highest_feasible_load(rows, request(target="5"), minimum)
+    assert list(constraints.enumerate_feasible_plan_indices(rows, selected)) == []
+
+
 def test_empty_candidate_set_has_no_feasible_plan():
     rows = candidates([], [])
     assert list(constraints.enumerate_feasible_plan_indices(rows, request())) == []

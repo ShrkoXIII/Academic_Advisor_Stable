@@ -89,10 +89,17 @@ def build_promotion_manifest(project_root, *, archived_feature_contract=None):
     source_metadata_path = source_dir / "model_metadata.json"
     source = read_artifact_json(source_metadata_path)
     source_evidence = verify_training_sources(root, source, archived_feature_contract=archived_feature_contract)
+    return assemble_manifest(root, source_dir, source, source_evidence)
+
+
+def assemble_manifest(root, source_dir, source, source_evidence, *, stage2_directory=None):
+    """Pin verified training outputs using the same logical paths for relocated bundles."""
+    source_metadata_path = source_dir / "model_metadata.json"
     for name in ("grade_regressor.txt", "fail_risk_classifier.txt", "category_levels.json"):
         verify_artifact_hash(source_dir / name, source["artifact_sha256"][name])
     official_relative = paths.MODEL_METADATA_PATH.relative_to(paths.PROJECT_ROOT).as_posix()
-    official_path = project_file(root, official_relative)
+    official_path = (project_file(root, official_relative) if stage2_directory is None
+                     else stage2_directory / paths.MODEL_METADATA_PATH.name)
     official = read_artifact_json(official_path)
     stages = {}
     for stage, metadata, metadata_path in (
@@ -103,7 +110,10 @@ def build_promotion_manifest(project_root, *, archived_feature_contract=None):
         originals = {
             "grade": source_dir / "grade_regressor.txt", "fail": source_dir / "fail_risk_classifier.txt",
             "category_levels": source_dir / "category_levels.json",
-        } if stage == "stage1" else {key: project_file(root, name) for key, name in relative.items()}
+        } if stage == "stage1" else {
+            key: (project_file(root, name) if stage2_directory is None else stage2_directory / Path(name).name)
+            for key, name in relative.items()
+        }
         models = {
             role: {"path": relative[role], "sha256": file_sha256(originals[role]),
                    "target": target, "objective": objective}
@@ -111,7 +121,9 @@ def build_promotion_manifest(project_root, *, archived_feature_contract=None):
         }
         models["fail"]["target_definition"] = "final_mark < 50"
         provenance = {
-            "metadata_path": metadata_path.relative_to(root).as_posix(),
+            "metadata_path": ((paths.COURSE_ONLY_MODEL_DIR / metadata_path.name)
+                              .relative_to(paths.PROJECT_ROOT).as_posix()
+                              if stage == "stage1" else official_relative),
             "metadata_sha256": file_sha256(metadata_path),
             "metadata": {
                 key: deepcopy(value) for key, value in metadata.items()
@@ -124,7 +136,8 @@ def build_promotion_manifest(project_root, *, archived_feature_contract=None):
         if stage == "stage1":
             provenance["input_sha256_at_promotion"] = deepcopy(source["input_sha256"])
             provenance["source_artifact_sha256_at_promotion"] = {
-                path.relative_to(root).as_posix(): file_sha256(path) for path in originals.values()
+                (paths.COURSE_ONLY_MODEL_DIR / path.name).relative_to(paths.PROJECT_ROOT).as_posix():
+                file_sha256(path) for path in originals.values()
             }
         stages[stage] = {
             "feature_contract": stage_feature_contract(stage), "training_as_of_part": cutoff,
@@ -200,13 +213,23 @@ experimental model bytes, official assets, datasets and history are read-only.
                                  ("fail_risk_classifier.txt", "fail_model.txt"),
                                  ("category_levels.json", "category_levels.json")):
             shutil.copyfile(source_dir / original, bundle / copied)
+        stage2_directory = None
+        if local_demo:
+            stage2_directory = bundle / paths.DEMO_STAGE2_DIR.name
+            stage2_directory.mkdir()
+            stage2_files = (*artifact_relative_paths("stage2").values(),
+                            manifest["stages"]["stage2"]["provenance"]["metadata_path"])
+            for name in stage2_files:
+                source = project_file(root, name)
+                shutil.copyfile(source, stage2_directory / source.name)
         manifest_path = bundle / "manifest.json"
         manifest_path.write_text(
             json.dumps(manifest, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
             encoding="utf-8", newline="\n",
         )
         # Reload serialized evidence and validate all four binary headers before publish.
-        load_manifest_assets(read_artifact_json(manifest_path), project_root=root, shortlist_directory=bundle)
+        load_manifest_assets(read_artifact_json(manifest_path), project_root=root, shortlist_directory=bundle,
+                             stage2_directory=stage2_directory)
         for name, expected in manifest["stages"]["stage1"]["provenance"]["input_sha256_at_promotion"].items():
             _verify_training_input(root, name, expected, archived_feature_contract)
         verify_artifact_hash(source_dir / "model_metadata.json",

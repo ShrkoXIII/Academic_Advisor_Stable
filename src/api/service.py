@@ -4,6 +4,7 @@ from threading import Lock
 from src import paths
 from src.features.frozen_history import validate_history_selection
 from src.grade_scale import GradeScale
+from src.recommendation.annual import AnnualModels, HISTORICAL_CUTOFFS
 from src.recommendation.history_update import FrozenHistoryManager
 from src.recommendation.registration_policy import candidate_credit_caps, intersect_credit_bounds
 from src.recommendation.serving import (
@@ -25,14 +26,16 @@ PUBLIC_METADATA = {"input_fingerprint_version", "input_sha256",
                    "expected_points_method", "balance_policy_version", "received_candidate_count", "candidate_count",
                    "stage1_row_count", "feasible_plan_count", "shortlist_count", "shortlist_limit", "shortlist_plan_ids",
                    "scored_plan_count", "stage2_row_count", "returned_plan_count", "top_k", "global_top_k_guaranteed",
-                   "credit_policy", "target_credits", "allowed_failed_repeat_credits", "allowed_withdrawn_repeat_credits",
+                   "credit_policy", "requested_credits", "target_credits", "allowed_failed_repeat_credits", "allowed_withdrawn_repeat_credits",
                    "projected_gpa_method", "production_ranking_strategy", "usage", "max_new_courses"}
 
 
 class ApiService:
     def __init__(self, *, settings=None, catalog=None, grade_scale=None, history_manager=None, engine=None, history_store=None,
-                 request_store=None):
+                 request_store=None, agpa_client=None):
         self.settings = settings or ApiSettings()
+        self.annual_models = AnnualModels()
+        self.agpa_client = agpa_client
         self.catalog, self.grade_scale = catalog, grade_scale
         self.history_manager = history_manager or (engine.history_manager if engine is not None else None)
         self.engine = engine
@@ -285,10 +288,87 @@ class ApiService:
     def recommend(self, request):
         """Validate and prepare PHP inputs, run inference, then expose safe output."""
         student, courses = self._validate_recommendation_inputs(request)
-        cutoff, target, mode, candidates, history = self._prepare_recommendation_context(request, student, courses)
+        context = self._prepare_recommendation_context(request, student, courses)
+        return self._recommend_validated(request, student, courses, context)
+
+    def _recommend_validated(self, request, student, courses, context):
+        cutoff, target, mode, candidates, history, engine = context
         engine_request = self._build_engine_request(request, courses, candidates, target)
-        output = self._run_recommendation(student, candidates, engine_request, request, cutoff, mode, history)
-        return self._recommendation_response(output, student, courses, target, cutoff, mode)
+        output = self._run_recommendation(student, candidates, engine_request, request, cutoff, mode, history, engine)
+        result = self._recommendation_response(output, student, courses, target, cutoff, mode)
+        result["metadata"]["training_as_of_part"] = self._training_cutoff(engine)
+        if request.get("calculate_agpa") is True:
+            best = next((p for p in result["recommendations"] if p["rank"] == 1), None)
+            result["agpa"] = ({"status": "unavailable", "code": "NO_FEASIBLE_PLAN"} if best is None
+                              else {"plan_id": best["plan_id"], **self._agpa(request, best)})
+        return result
+
+    def _agpa(self, request, plan):
+        """Only score the selected plan, after inference has released the worker lock."""
+        from .agpa import AgpaClient, calculate_agpa
+
+        source = request["courses_api_response"]["data"]["availableCourses"]
+        counts = {}
+        selected = {row["course_id"]: row for row in plan["courses"]}
+        for row in source:
+            course_id = row["COURSE_ID"].strip()
+            if course_id not in selected:
+                continue
+            # An observed registration may be ineligible for a proposal and
+            # hence have skipped the candidate-level temporal checks.
+            previous = str(row.get("LAST_PART_ID") or "").strip()
+            try:
+                if previous.lower() not in {"", "null"} and part(previous) >= part(request["part_id"]):
+                    return {"status": "unavailable", "code": "AGPA_INVALID_ATTEMPTS"}
+                if (number(row.get("COURSE_CREDITS"), "COURSE_CREDITS")
+                        != number(selected[course_id]["course_credits"], "course_credits")):
+                    return {"status": "unavailable", "code": "AGPA_CREDIT_MISMATCH"}
+            except ApiError:
+                return {"status": "unavailable", "code": "AGPA_INVALID_COURSE"}
+            counts[course_id] = row.get("ATTEMPTS_COUNT")
+        if any(counts.get(course_id) is None for course_id in selected):
+            return {"status": "unavailable", "code": "AGPA_MISSING_ATTEMPTS"}
+        client = self.agpa_client if self.agpa_client is not None else AgpaClient.from_env(self.settings)
+        result = calculate_agpa(
+            client, student_id=request["student_id"].strip(), degree_id=request["degree_id"].strip(),
+            part_id=part(request["part_id"]), summaries=request["student_api_response"]["data"]["studentSummaryInfo"],
+            courses=plan["courses"], retake_counts=counts,
+        )
+        if (result.get("code") == "AGPA_NO_PREVIOUS_REGISTRATION" and self._first_registration(request)):
+            return {"status": "ok", "source": "first_semester", "value": plan["expected_plan_gpa"]}
+        return result
+
+    @staticmethod
+    def _first_registration(request):
+        data = request["student_api_response"]["data"]
+        target = part(request["part_id"])
+        start = data["studentDegreeInfo"].get("START_SEMESTER_ID")
+        if str(start) == str(target):
+            return True
+        # A non-enrolled semester between admission and the first registration
+        # is possible. Require evidence reaching admission, not a truncated list.
+        history = data["studentSummaryInfo"]
+        return (bool(history) and str(start) == str(min(part(row["PART_ID"]) for row in history))
+                and all(number(row["SEMESTER_REG_COURSES"], "SEMESTER_REG_COURSES") == 0 for row in history))
+
+    def _training_cutoff(self, engine):
+        artifacts = getattr(engine, "artifacts", self.artifacts)
+        return max(part(stage["training_as_of_part"]) for stage in artifacts.manifest["stages"].values())
+
+    def engine_for_part(self, target):
+        """Resolve per request, preserving the base engine for other requests and admin operations."""
+        if target // 10 < min(HISTORICAL_CUTOFFS):
+            raise ApiError("MODEL_YEAR_UNAVAILABLE", "No model was trained before this academic year.")
+        try:
+            engine = self.annual_models.select(target, self.engine, self.history_manager)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError):
+            raise ApiError("MODEL_YEAR_UNAVAILABLE", "The requested model bundle is unavailable or invalid.",
+                           status_code=503) from None
+        if engine is None:
+            raise ApiError("DEPENDENCY_UNAVAILABLE", "Recommendation dependencies are unavailable.", status_code=503)
+        if target <= self._training_cutoff(engine):
+            raise ApiError("TRAINING_CUTOFF_OVERLAP", "Target must follow every model training cutoff.")
+        return engine
 
     def _validate_recommendation_inputs(self, request):
         """Collect both diagnostics before rejecting invalid inputs."""
@@ -311,26 +391,25 @@ class ApiService:
             validate_history_selection(target, cutoff, allow_older_history=mode == "backtesting")
         except ValueError:
             raise ApiError("INVALID_HISTORY_CUTOFF", "History cutoff does not satisfy the requested temporal policy.") from None
-        candidates = courses.normalized["candidates"]
+        candidates = courses.normalized["candidates"] if not courses.errors else []
         if (self.settings.performance_test_mode and
                 len(candidates) > self.settings.performance_test_max_candidates):
             raise ApiError("PERFORMANCE_TEST_LIMIT", "Entire request exceeds the configured performance test limit.")
         manager = self.history_manager
-        if not self._recommendation_ready(manager is not None):
+        if manager is None or self.catalog is None or self.grade_scale is None:
             raise ApiError("DEPENDENCY_UNAVAILABLE", "Recommendation dependencies are unavailable.", status_code=503)
         # Unknown histories are retained only where the existing snapshot contract
         # permits null; no totals or GPA lags are invented here.
-        if "observed_gap_semesters" in student.unavailable_fields or student.checks.get("student_history_schema") != "verified":
+        if (student.checks.get("student_history_schema") != "verified"
+                or ("observed_gap_semesters" in student.unavailable_fields and not self._first_registration(request))):
             raise ApiError("INSUFFICIENT_STUDENT_HISTORY", "Student history cannot support required temporal features.")
-        for stage in self.artifacts.manifest["stages"].values():
-            if target <= part(stage["training_as_of_part"]):
-                raise ApiError("TRAINING_CUTOFF_OVERLAP", "Target must follow every model training cutoff.")
+        engine = self.engine_for_part(target)
         try:
             history = pin_serving_history(manager, target_part=target, history_as_of_part=cutoff,
                                           allow_older_history=mode == "backtesting")
         except (ValueError, OSError):
             raise ApiError("HISTORY_UNAVAILABLE", "The exact requested history snapshot is unavailable or incompatible.", status_code=503) from None
-        return cutoff, target, mode, candidates, history
+        return cutoff, target, mode, candidates, history, engine
 
     def _build_engine_request(self, request, courses, candidates, target):
         """Intersect confirmed credit bounds and prepare exact plan constraints."""
@@ -359,14 +438,16 @@ class ApiService:
                           "max_new_courses": rules["MAX_NEW_COURSES"]}
         if courses.normalized["completion_overflow_group_ids"]:
             engine_request["completion_overflow_group_ids"] = courses.normalized["completion_overflow_group_ids"]
+        if request.get("maximize_available_credits") is True:
+            # An automatic target is a ceiling. Explicit ranges keep their own lower bound.
+            engine_request["fallback_min_credits"] = rules["effective_min"] if exact is not None else effective[0]
         return engine_request
 
-    def _run_recommendation(self, student, candidates, engine_request, request, cutoff, mode, history):
+    def _run_recommendation(self, student, candidates, engine_request, request, cutoff, mode, history, engine):
         """Protect the existing engine call with the serving-worker lock."""
         if not self._inference_lock.acquire(blocking=False):
             raise ApiError("INFERENCE_BUSY", "Recommendation worker is busy.", status_code=503)
         try:
-            engine = self.engine
             recommend = engine.recommend_from_payloads
             options = {"student_payload": {"snapshot": student.normalized, "candidates": candidates},
                        "request_payload": engine_request, "top_k": request.get("top_k", 3)}

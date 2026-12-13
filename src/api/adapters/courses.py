@@ -80,6 +80,8 @@ def _course(raw, index, expected, context, policy, catalog, candidates, seen, gr
               "plan_year_order": values["year"], "plan_semester_order": values["semester"],
               "plan_credits_count": maximum, "requirement_group_id": group_id}
     record["previous_course_status"] = validate_previous_course_status(raw, values, field, expected, context, result)
+    if values["attempts"] == 0 and record["previous_course_status"] == "WITHDRAWN":
+        record["attempt_number"] = 2
     validate_course_catalog(values, catalog, field, result)
     if values["requirement"] in ELECTIVE_REQUIREMENT_TYPE_IDS:
         group_policies[group_id] = remaining_requirement_credits(maximum, overflow=Decimal(0), completed=passed)

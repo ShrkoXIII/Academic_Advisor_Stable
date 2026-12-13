@@ -5,8 +5,10 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 
 import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "academic_advisor_streamlit"))
 from ui_client import (ClientError, Config, HttpClient, encode_json, load_context, make_payloads,
@@ -71,11 +73,45 @@ def test_upstream_http_error_names_endpoint_and_parameter_keys(config):
     assert "private-student-id" not in str(error.value)
 
 
+@pytest.mark.parametrize(("endpoint", "request_method", "error_type", "expected"), [
+    ("Student API", lambda client: client.student("private-student-id", 20251),
+     requests.exceptions.ConnectTimeout, "فتح الاتصال"),
+    ("Courses API", lambda client: client.courses("private-student-id", "private-degree-id", 20251),
+     requests.exceptions.ConnectionError, "تعذّر الاتصال"),
+    ("History API", lambda client: client.frozen_history(20243),
+     requests.exceptions.ReadTimeout, "انتظار رد"),
+    ("FastAPI", lambda client: client.health(),
+     requests.exceptions.ConnectTimeout, "فتح الاتصال"),
+])
+def test_network_failure_identifies_endpoint_without_private_details(config, endpoint, request_method, error_type, expected):
+    session = Mock()
+    session.request.side_effect = error_type("private transport details")
+    client = HttpClient(replace(config, history_method="POST"), session)
+
+    with pytest.raises(ClientError, match=endpoint) as error:
+        request_method(client)
+
+    message = str(error.value)
+    assert expected in message
+    assert all(value not in message for value in ("private-", "https://", "127.0.0.1"))
+
+
 def test_term_cutoff():
     assert previous_academic_part(20262) == 20261
     assert previous_academic_part(20261) == 20253
     with pytest.raises(ClientError):
         previous_academic_part(20264)
+
+
+def test_recommendation_gets_a_separate_response_timeout(config):
+    session = FakeSession([FakeResponse(200, {}) for _ in range(5)])
+    client = HttpClient(replace(config, recommendation_timeout=150), session)
+    client.student("synthetic", 20251)
+    client.health()
+    client.advisor("POST", "/api/v1/recommendations", data={})
+    client.advisor("POST", "/recommend", data={})
+    client.advisor("POST", "/api/v1/semester-evaluations", data={})
+    assert [call[2]["timeout"] for call in session.calls] == [(5, 5), (5, 5), (5, 150), (5, 150), (5, 150)]
 
 
 def test_parameter_mapping():

@@ -235,7 +235,8 @@ def validate_artifact_manifest(manifest):
         raise ValueError("GradeScale path/content identity mismatch.")
 
 
-def load_manifest_assets(manifest, *, project_root, shortlist_directory=None, target_part=None):
+def load_manifest_assets(manifest, *, project_root, shortlist_directory=None, stage2_directory=None,
+                         target_part=None):
     """Shared validation for publication staging and ordinary artifact loading."""
     validate_artifact_manifest(manifest)
     if target_part is not None:
@@ -246,9 +247,11 @@ def load_manifest_assets(manifest, *, project_root, shortlist_directory=None, ta
     for stage in ("stage1", "stage2"):
         entry = manifest["stages"][stage]
         relative = artifact_relative_paths(stage)
-        selected = {key: project_file(project_root, value) for key, value in relative.items()}
-        if stage == "stage1" and shortlist_directory is not None:
-            selected = {key: Path(shortlist_directory) / Path(value).name for key, value in relative.items()}
+        directory = shortlist_directory if stage == "stage1" else stage2_directory
+        if directory is None:
+            selected = {key: project_file(project_root, value) for key, value in relative.items()}
+        else:
+            selected = {key: Path(directory) / Path(value).name for key, value in relative.items()}
         pairs.append(load_model_pair(entry, selected))
         evidence = entry["provenance"]
         if stage == "stage1":
@@ -264,7 +267,8 @@ def load_manifest_assets(manifest, *, project_root, shortlist_directory=None, ta
             relative_metadata = paths.MODEL_METADATA_PATH.relative_to(paths.PROJECT_ROOT).as_posix()
             if evidence["metadata_path"] != relative_metadata:
                 raise ValueError("Official metadata path mismatch.")
-            metadata_path = project_file(project_root, relative_metadata)
+            metadata_path = (project_file(project_root, relative_metadata) if stage2_directory is None
+                             else Path(stage2_directory) / paths.MODEL_METADATA_PATH.name)
             verify_artifact_hash(metadata_path, evidence["metadata_sha256"])
             current_metadata = read_artifact_json(metadata_path)
             for obsolete_field in ("dataset_version", "feature_engineering_version", "format_version"):

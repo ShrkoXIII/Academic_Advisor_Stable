@@ -65,7 +65,8 @@ def split_inputs(request):
             "source_contexts": {component: request["source_contexts"][component]},
             "integration_context": {key: integration[key] for key in fields if key in integration},
         }
-    option_fields = ("history_as_of_part", "target_credits", "min_credits", "max_credits", "top_k", "mode")
+    option_fields = ("history_as_of_part", "target_credits", "min_credits", "max_credits", "top_k", "mode",
+                     "maximize_available_credits")
     payloads["student"]["recommendation"] = {key: request[key] for key in option_fields if key in request}
     return payloads
 
@@ -189,6 +190,57 @@ def test_university_ui_requests_exact_student_maximum(api_client, maximum):
         assert body["metadata"]["target_credits"] == maximum
         assert body["recommendations"]
         assert all(plan["total_credits"] == 6 for plan in body["recommendations"])
+
+
+@pytest.mark.parametrize("maximum,eligible,expected", [
+    (21, 6, 18),  # Every available course is needed.
+    (18, 7, 18),  # More hours are available but the ceiling is reachable.
+    (17, 7, 15),  # The ceiling is not a sum of three-credit courses.
+])
+def test_university_ui_chooses_highest_feasible_total_once(api_client, maximum, eligible, expected):
+    client, engine, source = api_client
+    data = source["courses_api_response"]["data"]
+    data["registserRule"].update(MAX_CREDITS=str(maximum), MAX_STUDY_CREDITS="21",
+                                 GRAD_MAX_LOAD="21", MAX_NEW_COURSES="10", MIN_CREDITS="12")
+    first = data["availableCourses"][0]
+    data["availableCourses"] = [dict(first, COURSE_ID=f"c-{i}", CREDITS_COUNT="30",
+                                    IS_REQUESTABLE="Y" if i < eligible else "N") for i in range(8)]
+    client.app.state.api_service.catalog = sample_catalog(source)
+    data["availableCourses"].append(deepcopy(data["availableCourses"][0]))
+    request = combine_request(source["student_id"], source["degree_id"], source["part_id"],
+        source["history_as_of_part"], source["student_api_response"], source["courses_api_response"],
+        source["integration_context"], {})
+    response = post(client, request)
+    assert response.status_code == 200, response.json()
+    body = response.json()
+    assert body["status"] == "ok" and body["recommendations"]
+    assert body["metadata"]["requested_credits"] == str(maximum)
+    assert body["metadata"]["target_credits"] == str(expected)
+    assert body["metadata"]["candidate_count"] == eligible
+    assert body["metadata"]["credit_policy"] == "highest_feasible"
+    assert {plan["total_credits"] for plan in body["recommendations"]} == {expected}
+    assert len(engine.artifacts.stage1.grade_model.matrices) == 1
+    assert len(engine.artifacts.stage2.grade_model.matrices) == 1
+    parts = split_inputs(request)
+    assert post(client, parts["student"], "/api/v1/recommendation-inputs/student").status_code == 202
+    assert post(client, parts["courses"], "/api/v1/recommendation-inputs/courses").json() == body
+
+
+@pytest.mark.parametrize("minimum,expected", [("3", 6), ("7", None)])
+def test_automatic_target_respects_new_course_limit_and_minimum(api_client, minimum, expected):
+    client, engine, request = api_client
+    request["courses_api_response"]["data"]["registserRule"].update(MAX_CREDITS="9", MIN_CREDITS=minimum)
+    request.update(target_credits=9, maximize_available_credits=True)
+    response = post(client, request)
+    assert response.status_code == 200, response.json()
+    body = response.json()
+    if expected is None:
+        assert body["status"] == "no_feasible_plan" and not body["recommendations"]
+        assert not engine.artifacts.stage2.grade_model.matrices
+    else:
+        assert body["metadata"]["target_credits"] == str(expected)
+        assert body["metadata"]["feasible_plan_count"] == 6
+        assert {plan["total_credits"] for plan in body["recommendations"]} == {expected}
 
 
 @pytest.mark.parametrize(("mode", "completed", "overflow", "feasible_count"), [

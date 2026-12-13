@@ -18,7 +18,7 @@ from src.recommendation.plan_generation import build_plan_rows
 from src.recommendation.plan_scoring import summarize_scored_plans
 
 
-def predict_observed_plan(engine, snapshot, courses, *, history_as_of_part):
+def predict_observed_plan(engine, snapshot, courses, *, history_as_of_part, pinned_history=None):
     identity = {key: _payload_id(snapshot.get(key), key) for key in ("student_id", "degree_id")}
     identity["part_id"] = _payload_part(snapshot.get("part_id"))
     normalized = normalize_student_payload(snapshot, **identity)
@@ -36,8 +36,13 @@ def predict_observed_plan(engine, snapshot, courses, *, history_as_of_part):
         raise ValueError("The complete registered plan is required for prediction.")
     if base.empty:
         raise ValueError("Supply the actual registered courses with their pre-target features.")
-    history = engine.history_manager.capture(target_part=target,
-        history_as_of_part=history_as_of_part, allow_older_history=False)
+    if pinned_history is None:
+        history = engine.history_manager.capture(target_part=target,
+            history_as_of_part=history_as_of_part, allow_older_history=False)
+    else:
+        history = pinned_history.snapshot
+        if history.as_of_part != history_as_of_part:
+            raise ValueError("Pinned history does not match the observed plan cutoff.")
     for key, value in normalized.items():
         base[key] = value
     values = history.apply(base)

@@ -9,14 +9,19 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = (".gitattributes", ".gitignore", ".env.example", "README.md", "pyproject.toml",
               "requirements.lock", "docs/api_contract.md", "docs/CHANGELOG.md",
-              "docs/architecture.md", "docs/data_dictionary.md", "docs/limitations.md")
+              "docs/architecture.md", "docs/data_dictionary.md", "docs/limitations.md",
+              "docs/README_RECOMMENDATION_AR.md")
 RUNTIME_FILES = (
     "models/grade_regressor.txt", "models/fail_risk_classifier.txt", "models/model_metadata.json",
     "models/shortlist/grade_model.txt", "models/shortlist/fail_model.txt",
     "models/shortlist/category_levels.json", "models/shortlist/manifest.json",
     "models/shortlist_training/grade_regressor.txt", "models/shortlist_training/fail_risk_classifier.txt",
     "models/shortlist_training/category_levels.json", "models/shortlist_training/model_metadata.json",
-    "data/artifacts/category_levels.json", "data/artifacts/build_manifest.json",
+    "models/demo/grade_model.txt", "models/demo/fail_model.txt",
+    "models/demo/category_levels.json", "models/demo/manifest.json",
+    "models/demo/stage2/grade_regressor.txt", "models/demo/stage2/fail_risk_classifier.txt",
+    "models/demo/stage2/category_levels.json", "models/demo/stage2/model_metadata.json",
+    "data/artifacts/category_levels.json",
     "data/artifacts/history/as_of_20243/course_history_state.pkl",
     "data/artifacts/history/as_of_20243/metadata.json",
     "data/artifacts/history/as_of_20251/course_history_state.pkl",
@@ -158,7 +163,7 @@ def main():
     from src.features.frozen_history import load_frozen_history
     engine = TwoStagePlanRecommender.load()
     for cutoff in (20243, 20251):
-        load_frozen_history(cutoff, dataset_version="V2")
+        load_frozen_history(cutoff)
     for evidence in engine.artifacts.manifest["ranking_policy"]["human_approval"]["evidence"].values():
         if hashlib.sha256(blobs[evidence["path"]]).hexdigest() != evidence["sha256"]:
             raise ValueError("Packaged approval evidence differs from the pinned bytes.")

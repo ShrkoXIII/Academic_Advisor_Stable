@@ -121,7 +121,7 @@ def test_cli_defaults_to_canonical_sources_and_saves_source_hashes(tmp_path, mon
 
 @pytest.mark.parametrize("filename", ["finalized_outcomes.parquet", "export.parquet"])
 def test_cli_accepts_custom_source_by_contract_without_filename_label(tmp_path, filename):
-    source_path = tmp_path / "outcomes.parquet"
+    source_path = tmp_path / filename
     outcomes().to_parquet(source_path)
     root = tmp_path / "history"
     cli.main(["--as-of-part", "20243", "--finalized-through-part", "20243",

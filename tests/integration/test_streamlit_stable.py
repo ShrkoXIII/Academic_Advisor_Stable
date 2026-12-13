@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 from threading import Event
+from unittest.mock import Mock, call
 
 import pandas as pd
 import pytest
@@ -28,12 +29,35 @@ def set_saved_replies(app, request, *, target=None):
         app.file_uploader(key=widget).set_value((f"{widget}.json", json.dumps(response).encode(), "application/json"))
 
 
+def mock_university_replies(monkeypatch, request):
+    courses = deepcopy(request["courses_api_response"])
+    courses["data"]["registserRule"]["MAX_CREDITS"] = str(request["target_credits"])
+    upstream = Mock()
+    upstream.student.return_value = request["student_api_response"]
+    upstream.courses.return_value = courses
+    upstream.frozen_history.return_value = {"part_id": request["history_as_of_part"], "statistics_row_count": 1}
+    for name in ("student", "courses", "frozen_history"):
+        monkeypatch.setattr(HttpClient, name, getattr(upstream, name))
+    return upstream
+
+
+def mock_demo_service(monkeypatch, tmp_path, engine, catalog):
+    service = demo.DemoService(engine=engine, catalog=catalog, grade_scale=engine.artifacts.grade_scale)
+    manifest = tmp_path / "demo-manifest.json"
+    manifest.write_text(str(manifest), encoding="utf-8")
+    monkeypatch.setattr(paths, "DEMO_MANIFEST_PATH", manifest)
+    monkeypatch.setattr(demo, "load_demo_service", lambda: service)
+    return service
+
+
 def test_initial_ui_loads_without_models_or_upstream_connections():
     app = AppTest.from_file(str(APP), default_timeout=20).run()
     assert len(app.exception) == 0
     assert app.title[0].value == "Academic Advisor — Stable"
-    assert app.sidebar.radio[0].value == "JSON محلي"
-    assert not app.text_area and all(radio.key != "local_json_source" for radio in app.radio)
+    source = app.sidebar.radio(key="input_source")
+    assert source.value == "JSON محلي"
+    assert source.options == ["JSON محلي", "واجهات الجامعة"]
+    assert not app.sidebar.checkbox and not app.text_area
     assert {uploader.key for uploader in app.file_uploader} == {"saved_student", "saved_courses"}
 
 
@@ -48,24 +72,20 @@ def test_a_new_invalid_request_clears_the_previous_evaluation():
 
 def test_local_demo_scores_two_students_without_http_or_holdout_rows(api_client, monkeypatch, tmp_path):
     _, engine, request = api_client
-    service = demo.DemoService(engine=engine, catalog=sample_catalog(request),
-                               grade_scale=engine.artifacts.grade_scale)
-    manifest = tmp_path / "demo-manifest.json"
-    manifest.write_text("synthetic demo cache key", encoding="utf-8")
-    monkeypatch.setattr(paths, "DEMO_MANIFEST_PATH", manifest)
+    service = mock_demo_service(monkeypatch, tmp_path, engine, sample_catalog(request))
     monkeypatch.setattr(paths, "TEMPORAL_TEST_FEATURES_PATH", tmp_path / "missing-holdout.parquet")
     monkeypatch.setattr(paths, "TWO_STAGE_MANIFEST_PATH", tmp_path / "missing-manifest.json")
     monkeypatch.setattr(paths, "STUDENT_COURSE_PATH", tmp_path / "no-registration.parquet")
-    monkeypatch.setattr(demo, "load_demo_service", lambda: service)
-    monkeypatch.setattr(HttpClient, "advisor", lambda *a, **k: pytest.fail("Demo must use local scoring"))
+    monkeypatch.setenv("ADVISOR_UI_HISTORY_METHOD", "invalid")
+    monkeypatch.setattr(HttpClient, "__init__", lambda *a, **k: pytest.fail("JSON must use local scoring"))
 
     app = AppTest.from_file(str(APP), default_timeout=20).run()
-    app.sidebar.checkbox(key="local_demo").check().run()
+    app.sidebar.button(key="health").click().run()
+    assert app.sidebar.success
     set_saved_replies(app, request)
     app.button(key="run_evaluation").click().run()
 
     assert not app.exception and not app.error
-    assert app.session_state["evaluation"]["demo"]
     assert app.session_state["evaluation"]["result"]["status"] == "ok"
     assert len(app.dataframe) == 3
     assert app.dataframe[1].value.empty
@@ -117,6 +137,10 @@ def test_local_demo_scores_two_students_without_http_or_holdout_rows(api_client,
     assert len(app.dataframe) == 3
     assert app.session_state["evaluation"]["request"]["student_id"] == request["student_id"]
 
+    app.sidebar.radio(key="input_source").set_value("واجهات الجامعة").run()
+    assert not app.exception and not app.dataframe
+    assert "evaluation" not in app.session_state
+
 
 def test_demo_worker_queues_another_request_while_scoring(monkeypatch):
     service = demo.DemoService()
@@ -143,7 +167,7 @@ def test_demo_worker_queues_another_request_while_scoring(monkeypatch):
     assert second.result(timeout=5) == "second"
 
 
-@pytest.mark.parametrize("local_demo", [False, True], ids=["api", "local-demo"])
+@pytest.mark.parametrize("local_demo", [False, True], ids=["university-api", "saved-json"])
 def test_ui_compares_actual_courses_with_only_the_best_recommendation(api_client, monkeypatch, tmp_path, local_demo):
     client, engine, request = api_client
     identity = {key: request[key] for key in ("student_id", "degree_id", "part_id")}
@@ -172,12 +196,15 @@ def test_ui_compares_actual_courses_with_only_the_best_recommendation(api_client
     manifest.write_text(str(manifest), encoding="utf-8")
     monkeypatch.setattr(paths, "TWO_STAGE_MANIFEST_PATH", manifest)
     monkeypatch.setattr(TwoStagePlanRecommender, "load", classmethod(lambda cls: engine))
-    service = demo.DemoService(engine=engine, catalog=catalog, grade_scale=engine.artifacts.grade_scale)
-    monkeypatch.setattr(paths, "DEMO_MANIFEST_PATH", manifest)
-    monkeypatch.setattr(demo, "load_demo_service", lambda: service)
+    if local_demo:
+        service = mock_demo_service(monkeypatch, tmp_path, engine, catalog)
+    else:
+        monkeypatch.setattr(demo, "load_demo_service", lambda: pytest.fail("University input must use FastAPI"))
+    upstream = mock_university_replies(monkeypatch, request)
 
     def advisor(self, method, path, *, data=None, admin=False):
         assert not local_demo
+        assert (method, path) == ("POST", "/api/v1/recommendations")
         assert data["top_k"] == 1
         response = client.request(method, path, json=data,
                                   headers={"X-API-Key": "synthetic-service"})
@@ -186,10 +213,18 @@ def test_ui_compares_actual_courses_with_only_the_best_recommendation(api_client
     monkeypatch.setattr(HttpClient, "advisor", advisor)
     app = AppTest.from_file(str(APP), default_timeout=20).run()
     if local_demo:
-        app.sidebar.checkbox(key="local_demo").check().run()
-    set_saved_replies(app, request)
+        set_saved_replies(app, request)
+    else:
+        app.sidebar.radio(key="input_source").set_value("واجهات الجامعة").run()
+        app.text_input[0].set_value(request["student_id"])
     app.button(key="run_evaluation").click().run()
     assert not app.exception and not app.error
+    expected_fetches = [
+        call.student(identity["student_id"], identity["part_id"]),
+        call.courses(identity["student_id"], identity["degree_id"], identity["part_id"]),
+        call.frozen_history(request["history_as_of_part"]),
+    ]
+    assert upstream.mock_calls == ([] if local_demo else expected_fetches)
     plans = app.session_state["evaluation"]["result"]["recommendations"]
     assert [plan["rank"] for plan in plans] == [1]
     assert len(app.dataframe) == (3 if local_demo else 2)
@@ -247,7 +282,8 @@ def test_ui_compares_actual_courses_with_only_the_best_recommendation(api_client
 
 @pytest.mark.parametrize("target", [20251, 20252], ids=["matching-semester", "different-semester"])
 def test_ui_accepts_saved_university_replies_offline(api_client, monkeypatch, tmp_path, target):
-    client, _, request = api_client
+    _, engine, request = api_client
+    service = mock_demo_service(monkeypatch, tmp_path, engine, sample_catalog(request))
     identity = {key: request[key] for key in ("student_id", "degree_id", "part_id")}
     context = request["integration_context"]
     context_file = tmp_path / "context.json"
@@ -258,32 +294,48 @@ def test_ui_accepts_saved_university_replies_offline(api_client, monkeypatch, tm
     }), encoding="utf-8")
     monkeypatch.setenv("ADVISOR_UI_INTEGRATION_CONTEXT_FILE", str(context_file))
     monkeypatch.setattr(paths, "STUDENT_COURSE_PATH", tmp_path / "no-registration.parquet")
-    def unexpectedly_called(*args, **kwargs):
-        pytest.fail("Saved university replies must not be fetched over HTTP")
-
-    for name in ("student", "courses", "frozen_history"):
-        monkeypatch.setattr(HttpClient, name, unexpectedly_called)
-
-    submitted = []
-
-    def advisor(self, method, path, *, data=None, admin=False):
-        submitted.append(data)
-        response = client.request(method, path, json=data, headers={"X-API-Key": "synthetic-service"})
-        return response.status_code, response.json(), dict(response.headers)
-
-    monkeypatch.setattr(HttpClient, "advisor", advisor)
+    submit = Mock(wraps=service.submit_recommendation)
+    monkeypatch.setattr(service, "submit_recommendation", submit)
     app = AppTest.from_file(str(APP), default_timeout=20).run()
     set_saved_replies(app, request, target=target)
     app.button(key="run_evaluation").click().run()
 
     assert not app.exception
     if target != request["part_id"]:
-        assert not submitted and "لا يطابق الفصل المطلوب" in app.error[0].value
+        submit.assert_not_called()
+        assert "لا يطابق الفصل المطلوب" in app.error[0].value
         return
-    assert not app.error and len(submitted) == 1
-    assert submitted[0]["source_contexts"] == {"student": identity, "courses": identity}
-    assert submitted[0]["target_credits"] == str(request["target_credits"])
+    assert not app.error
+    submit.assert_called_once()
+    submitted = submit.call_args.args[0]
+    assert submitted["source_contexts"] == {"student": identity, "courses": identity}
+    assert submitted["target_credits"] == request["target_credits"]
+    policy = submitted["integration_context"]["registration_policy"]
+    assert policy["source"] == context["registration_policy"]["source"]
+    assert policy["requirement_group_modes"] == context["registration_policy"]["requirement_group_modes"]
     result = app.session_state["evaluation"]["result"]
     assert result["status"] == "ok"
-    assert (result["part_id"], result["history_as_of_part"]) == (20251, 20243)
+    assert (result["metadata"]["part_id"], result["metadata"]["history_as_of_part"]) == (20251, 20243)
     assert any("الفصل المستهدف 20251 · التاريخ حتى الفصل 20243" == caption.value for caption in app.caption)
+
+
+def test_university_mode_reports_unready_fastapi_without_using_demo(api_client, monkeypatch):
+    _, _, request = api_client
+    mock_university_replies(monkeypatch, request)
+    monkeypatch.setattr(demo, "load_demo_service", lambda: pytest.fail("University input must use FastAPI"))
+    monkeypatch.setattr(HttpClient, "health", lambda self: (200, {
+        "model_readiness": {"ready": False}, "recommendation_readiness": {"ready": False},
+    }))
+    monkeypatch.setattr(HttpClient, "advisor", lambda *args, **kwargs: (
+        503, {"error": {"code": "DEPENDENCY_UNAVAILABLE"}}, {},
+    ))
+
+    app = AppTest.from_file(str(APP), default_timeout=20).run()
+    app.sidebar.radio(key="input_source").set_value("واجهات الجامعة").run()
+    app.sidebar.button(key="health").click().run()
+    assert "حزمة نماذج التوصية" in app.sidebar.warning[0].value
+    app.text_input[0].set_value(request["student_id"])
+    app.button(key="run_evaluation").click().run()
+    assert not app.exception and not app.dataframe
+    assert "فحص جاهزية الخدمة" in app.error[0].value
+    assert "DEPENDENCY_UNAVAILABLE" in app.json[0].value

@@ -142,6 +142,14 @@ def validate_previous_course_status(raw, values, field, expected, context, resul
                 raise
             raise ApiError("INVALID_STATUS", "Previous course status is unsupported.", field=field) from None
     last_part = _previous_part(raw.get("LAST_PART_ID"), field)
+    try:
+        actual = normalize_previous_status(raw.get("LAST_FINISH_STATUS"), official=True)
+    except ValueError:
+        raise ApiError("INVALID_STATUS", "Official previous course status is unsupported.", field=field) from None
+    # The registrar does not count a withdrawal towards the GPA repeat counter.
+    # Only a dated, strictly earlier withdrawal proves a model attempt here.
+    if attempts == 0 and actual == "WITHDRAWN" and last_part is not None:
+        attempts = 1
     if last_part is not None:
         if last_part >= expected["part_id"]:
             raise ApiError("FUTURE_SOURCE", "The previous course result must precede the target semester.",
@@ -149,10 +157,6 @@ def validate_previous_course_status(raw, values, field, expected, context, resul
         if attempts == 0:
             raise ApiError("CONFLICTING_STATUS", "Zero previous attempts cannot include a previous result semester.",
                            field=field + ".LAST_PART_ID")
-    try:
-        actual = normalize_previous_status(raw.get("LAST_FINISH_STATUS"), official=True)
-    except ValueError:
-        raise ApiError("INVALID_STATUS", "Official previous course status is unsupported.", field=field) from None
     last_mark = _previous_mark(raw.get("LAST_FINAL_MARK"), field)
     if attempts > 0 and "LAST_PART_ID" in raw and last_part is None and (actual != "UNKNOWN" or last_mark is not None):
         raise ApiError("MISSING_PREVIOUS_PART", "The previous course outcome needs its semester.",
